@@ -1,4 +1,6 @@
 import io,json,socket,unittest
+from urllib.error import HTTPError
+from retry import GitHubRateLimit, HTTPFailure
 from unittest.mock import patch,MagicMock
 from live_http import HTTP,Hold
 from public_media_transport import PublicDNS,ProxyPinnedHTTPS,media_transport
@@ -14,6 +16,40 @@ class Tests(unittest.TestCase):
         req=h.opener.open.call_args[0][0]
         self.assertEqual(req.full_url,'https://api.notion.com/v1/file_uploads/abc-def/send')
         self.assertIn(b'\x00\xff',req.data);self.assertIn(b'name="part_number"',req.data)
+    def test_github_rate_evidence_and_cooldown_across_methods(self):
+        for headers, message, expected in [
+            ({'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '152'}, 'denied', 52),
+            ({'Retry-After': '7'}, 'denied', 7),
+            ({}, 'You have exceeded a secondary rate limit.', 60),
+            ({}, 'Resource not accessible by integration', None),
+        ]:
+            with self.subTest(headers=headers, message=message):
+                transport = HTTP('https://api.github.com', {})
+                body = io.BytesIO(json.dumps({'message': message}).encode())
+                error = HTTPError('https://api.github.com/test', 403, 'Forbidden', headers, body)
+                transport.opener.open = MagicMock(side_effect=[error, Response(b'{}')])
+                with patch('live_http.time.time', return_value=100), patch('live_http.time.monotonic', return_value=5), patch('live_http.time.sleep') as sleep:
+                    with self.assertRaises(HTTPFailure) as caught:
+                        transport.request('PUT', '/test', {})
+                    self.assertEqual(isinstance(caught.exception, GitHubRateLimit), expected is not None)
+                    transport.request('GET', '/test')
+                if expected is None:
+                    sleep.assert_not_called()
+                else:
+                    sleep.assert_called_once_with(expected)
+                self.assertNotIn(message, str(caught.exception))
+
+    def test_long_github_limit_defers_followup_without_network_contact(self):
+        transport = HTTP('https://api.github.com', {})
+        error = HTTPError('https://api.github.com/test', 429, '', {'Retry-After':'1000'}, Response(b''))
+        transport.opener.open = MagicMock(side_effect=error)
+        with patch('live_http.time.monotonic', return_value=1), patch('live_http.time.sleep') as sleep:
+            for method in ('PUT', 'GET'):
+                with self.assertRaises(GitHubRateLimit):
+                    transport.request(method, '/test')
+        self.assertEqual(transport.opener.open.call_count, 1)
+        sleep.assert_not_called()
+
     def test_bad_upload_filename_never_requests(self):
         h=HTTP('https://api.notion.com',{})
         with self.assertRaises(Hold):h.send_file('abc','x\r\nAuthorization: injected','text/plain',b'x')

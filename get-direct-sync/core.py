@@ -1,5 +1,7 @@
 """Direct Get fan-out. No production defaults; injected transports for tests."""
 import base64, copy, hashlib, http.client, json, re, sqlite3, urllib.parse, urllib.request, urllib.error
+from collections import deque
+from itertools import zip_longest
 from retry import HTTPFailure,TransportFailure
 
 class Hold(RuntimeError): pass
@@ -28,6 +30,22 @@ def source_version(note):
         query='&'.join(f for f in fields if f.partition('=')[0] not in signature)
         attachment['url']=prefix+('?' + query if query else '')+(fragment_mark+fragment if fragment_mark else '')
     return digest(value)
+def same_observed_version(item, stored_version):
+    if stored_version is None:
+        return False
+    if stored_version == item['version']:
+        return True
+    # Get added a completed default to historical notes. Keep both immutable fingerprints valid.
+    note = item['note']
+    if 'generation_status' not in note:
+        alternate = dict(note, generation_status='completed')
+    elif note['generation_status'] == 'completed':
+        alternate = dict(note)
+        del alternate['generation_status']
+    else:
+        return False
+    return source_version(alternate) == stored_version
+
 def snapshot(note):
     if note.get('truncated') or note.get('is_truncated'): raise Hold('source_truncated')
     if not isinstance(note.get('content'),str) or not note.get('updated_at'): raise Hold('incomplete_source')
@@ -193,9 +211,12 @@ class Store:
             initial=self.db.execute("SELECT v FROM meta WHERE k='initialized'").fetchone() is None
             for s in snapshots:
                 old=self.db.execute('SELECT version FROM inventory WHERE id=?',(s['id'],)).fetchone()
-                if not initial and (old is None or old[0]!=s['version']):
-                    self.db.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?)',(s['id'],s['version'],canonical(s)))
-                if old is None or old[0]!=s['version']:
+                version = old[0] if old else None
+                changed = (not same_observed_version(s, version) if scan_state is not None
+                           else version != s['version'])
+                if changed:
+                    if not initial:
+                        self.db.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?)',(s['id'],s['version'],canonical(s)))
                     self.db.execute('INSERT OR REPLACE INTO inventory VALUES(?,?)',(s['id'],s['version']))
                 if 'summary_hash' in s:
                     self.db.execute('INSERT INTO source_summaries VALUES(?,?) ON CONFLICT(id) DO UPDATE SET summary_hash=excluded.summary_hash WHERE summary_hash!=excluded.summary_hash',(s['id'],s['summary_hash']))
@@ -273,7 +294,18 @@ class Store:
             self.db.execute('DELETE FROM pending WHERE id=?', (nid,))
         self._checkpoint()
 
-    def drain(self,sinks,limit=None,paused_ids=(),*,preserve_existing=False,priority_id=None):
+    @staticmethod
+    def _round_robin(groups, cursor):
+        # Each ID advances its earliest revision before its later ones.
+        groups.sort(key=lambda group: (group[0][0] <= cursor, group[0][0]))
+        active = deque(deque(group) for group in groups)
+        while active:
+            group = active.popleft()
+            yield group.popleft()
+            if group:
+                active.append(group)
+
+    def drain(self,sinks,limit=None,paused_ids=(),*,preserve_existing=False,recent_floor=None,can_start=None):
         self._ready()
         if set(sinks)!={'github','notion'}:raise Hold('both_sinks_required')
         counts={k:{'verified':0,'held':0} for k in sinks}
@@ -282,24 +314,34 @@ class Store:
         paused=set(map(str,paused_ids))
         rows=[row for row in self.db.execute('SELECT rowid,id,version,snapshot FROM pending ORDER BY rowid').fetchall() if row[1] not in paused]
         if limit is not None:
-            # Round-robin IDs, retaining strict version order within each ID.
-            queues={}
-            for row in rows:queues.setdefault(row[1],[]).append(row)
-            cursor=self.get('drain_cursor_v1') or 0
-            groups=sorted(queues.values(),key=lambda q:q[0][0])
-            groups=[q for q in groups if q[0][0]>cursor]+[q for q in groups if q[0][0]<=cursor]
-            # One newly discovered note can share a run with the old FIFO cursor.
-            if priority_id in queues and (limit > 1 or len(groups) == 1):
-                priority = queues[priority_id]
-                groups.remove(priority)
-                groups.insert(0, priority)
-            rows=[]
-            while groups:
-                rows.extend(q.pop(0) for q in groups)
-                groups=[q for q in groups if q]
+            progress = self.get('drain_cursors_v2') or {
+                'backlog': self.get('drain_cursor_v1') or 0, 'recent': 0, 'last': 'backlog'}
+            queues = {}
+            for row in rows:
+                queues.setdefault(row[1], []).append(row)
+            lanes = {'backlog': [], 'recent': []}
+            lane_by_id = {}
+            for nid, group in queues.items():
+                lane = 'backlog'
+                if recent_floor:
+                    created = json.loads(group[0][3])['note'].get('created_at')
+                    if isinstance(created, str) and created[:10] >= recent_floor:
+                        lane = 'recent'
+                lanes[lane].append(group)
+                lane_by_id[nid] = lane
+            # Alternate even across one-item runs, independently rotating past held IDs in each lane.
+            first = 'backlog' if progress['last'] == 'recent' else 'recent'
+            second = 'recent' if first == 'backlog' else 'backlog'
+            pairs = zip_longest(self._round_robin(lanes[first], progress[first]),
+                                self._round_robin(lanes[second], progress[second]))
+            rows = (row for pair in pairs for row in pair if row is not None)
+        time_deferred = False
         for rowid,nid,version,raw in rows:
             if limit is not None and attempted>=limit:break
             if nid in blocked:continue
+            if can_start is not None and not can_start():
+                time_deferred = True
+                break
             attempted+=1
             s=json.loads(raw)
             for name in ('github','notion'):
@@ -335,13 +377,19 @@ class Store:
                     else:
                         counts[name]['held']+=1
                 if nid in blocked:break
-            if nid not in blocked and all((self.receipt(k,nid) or {}).get('version')==s['version'] for k in sinks):
-                with self.db:
+            before = self.db.total_changes
+            with self.db:
+                if nid not in blocked and all((self.receipt(k,nid) or {}).get('version')==version for k in sinks):
                     self.db.execute('INSERT OR IGNORE INTO delivered VALUES(?,?)',(nid,version))
                     self.db.execute('DELETE FROM pending WHERE id=? AND version=?',(nid,version))
+                if limit is not None:
+                    lane = lane_by_id[nid]
+                    progress.update({lane: rowid, 'last': lane})
+                    self._set('drain_cursors_v2', progress)
+            if self.db.total_changes != before:
                 self._checkpoint()
-            if limit is not None:self.set('drain_cursor_v1',rowid)
-        return {**counts,'pending':self.pending_count(), **({'preserved_existing': preserved} if preserve_existing else {})}
+        return {**counts,'pending':self.pending_count(), **({'preserved_existing': preserved} if preserve_existing else {}),
+                **({'time_deferred': True} if time_deferred else {})}
 
 class GitHubSink:
     """Deterministic files, repository visibility gate, exact SHA compare-and-swap."""

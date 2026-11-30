@@ -29,6 +29,23 @@ class Sink:
   if self.fail:raise Hold('failure')
   return {'version':s['version']}
 class Tests(unittest.TestCase):
+ def test_generation_default_equivalence_preserves_source_and_real_changes(self):
+  original = note()
+  completed = dict(original, generation_status='completed')
+  old, new = snapshot(original), snapshot(completed)
+  self.assertNotEqual(old['version'], new['version'])
+  self.assertTrue(same_observed_version(new, old['version']))
+  self.assertTrue(same_observed_version(old, new['version']))
+  for different in (dict(original, generation_status=None),
+                    dict(original, generation_status='processing'),
+                    dict(completed, content='edited'),
+                    dict(completed, attachments=[{'type':'link','url':'https://example.test'}])):
+   self.assertFalse(same_observed_version(snapshot(different), old['version']))
+   self.assertFalse(same_observed_version(old, source_version(different)))
+  self.assertNotIn('generation_status', original)
+  self.assertEqual(completed['generation_status'], 'completed')
+  self.assertEqual((snapshot(original), snapshot(completed)), (old,new))
+
  def test_verified_signature_only_change_keeps_version_and_original(self):
   import copy
   n=note();n['attachments']=[{'type':'image','url':'https://mediacdn.umiwi.com/a.png?Expires=1&OSSAccessKeyId=a&Signature=x&size=%2f#fragment'}]
@@ -69,6 +86,50 @@ class Tests(unittest.TestCase):
    store=Store(path);sink=Selective();store.drain({'github':sink,'notion':Sink()},limit=1);self.assertEqual(sink.seen,[('11',first['version'])]);self.assertEqual(store.pending_count(),11)
    for _ in range(12):store.drain({'github':sink,'notion':Sink()},limit=1)
    self.assertEqual([v for nid,v in sink.seen if nid=='11'],[first['version'],second['version']]);self.assertEqual(store.pending_count(),10)
+ def test_recent_and_backlog_share_single_slots_after_restart_with_held_first_version(self):
+  class Record(Sink):
+   def __init__(self):
+    super().__init__()
+    self.seen = []
+   def sync(self, s, receipt=None):
+    self.seen.append((s['id'], s['version']))
+    if s['id'] == '20':
+     raise Hold('transport_uncertain')
+    return super().sync(s, receipt)
+
+  with tempfile.TemporaryDirectory() as root:
+   path = root + '/state'
+   store = Store(path)
+   store.accept([])
+   store.accept([snapshot(note(str(i))) for i in range(1, 15)])
+   recent = [snapshot(dict(note(str(i)), created_at='2026-11-25')) for i in range(20, 25)]
+   store.accept(recent)
+   store.accept([snapshot(dict(note('20', text='later'), created_at='2026-11-25'))])
+   store.set('drain_cursor_v1', 3)
+   store.db.close()
+   sink = Record()
+   for _ in range(10):
+    store = Store(path)
+    store.drain({'github': sink, 'notion': Sink()}, limit=1, recent_floor='2026-11-20')
+    store.db.close()
+   self.assertEqual([nid for nid, _ in sink.seen], ['20','4','21','5','22','6','23','7','24','8'])
+   self.assertEqual(sink.seen[0][1], recent[0]['version'])
+
+ def test_time_deferral_leaves_next_revision_and_cursor_intact(self):
+  store = Store(':memory:')
+  store.accept([])
+  store.accept([snapshot(note('1')), snapshot(dict(note('2'), created_at='2026-11-25'))])
+  sinks = {'github': Sink(), 'notion': Sink()}
+  def drain(allowed):
+   return store.drain(sinks, limit=2, recent_floor='2026-11-20', can_start=lambda: next(allowed))
+  self.assertTrue(drain(iter([False]))['time_deferred'])
+  self.assertIsNone(store.get('drain_cursors_v2'))
+  self.assertEqual((sinks['github'].calls, sinks['notion'].calls), (0, 0))
+  self.assertTrue(drain(iter([True, False]))['time_deferred'])
+  self.assertEqual(store.get('drain_cursors_v2'), {'backlog': 0, 'recent': 2, 'last': 'recent'})
+  self.assertEqual(list(store.db.execute('SELECT id FROM pending')), [('1',)])
+  self.assertEqual(drain(iter([True]))['pending'], 0)
+
  def test_paused_pending_never_reaches_either_sink(self):
   for limit in (None,1,10):
    with self.subTest(limit=limit):

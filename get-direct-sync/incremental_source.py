@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import zlib
 
-from core import Hold, Store, canonical, digest, identity
+from core import Hold, Store, canonical, digest, identity, same_observed_version
 from remote_state import MAX_COMPRESSED, MAX_RAW
 
 # Leave space for delivery intents, receipts and the source index.
@@ -112,7 +112,7 @@ def admit_window(selector, source, snapshots, batch_size, recent_floor):
     store = selector.store
     inventory = dict(store.db.execute('SELECT id,version FROM inventory'))
     holds = source.holds
-    changed = [s for s in snapshots if inventory.get(s['id']) != s['version']]
+    changed = [s for s in snapshots if not same_observed_version(s, inventory.get(s['id']))]
     for hold in holds:
         prior = store.get('source_hold:' + hold['id']) or {}
         if prior.get('status') != 'held' or any(prior.get(k) != hold[k] for k in ('version', 'reason')):
@@ -145,11 +145,10 @@ def admit_window(selector, source, snapshots, batch_size, recent_floor):
                         preview.db.backup(store.db)
                         store._checkpoint()
                     selector.committed = True
-                    priority = next((s['id'] for s in admitted if s['id'] in fresh), None)
-                    return admitted, new_holds, priority, len(deferred)
+                    return admitted, new_holds, len(deferred)
                 if not candidates:
                     # Preserve the last persisted scan window so the source is retried after drain.
-                    return [], [], None, len(changed)
+                    return [], [], len(changed)
                 largest = max(candidates, key=lambda s: len(canonical(s).encode()))
                 candidates.remove(largest)
                 oversized.append(largest['id'])

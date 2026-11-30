@@ -107,6 +107,33 @@ class WindowTests(unittest.TestCase):
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_default_status_refreshes_summaries_without_consuming_admission_or_changing_delivery(self):
+        from incremental_source import admit_window
+        store = Store(':memory:')
+        baseline = note('1')
+        prior = dict(note('2'), generation_status='completed')
+        seed(store, [baseline])
+        store.accept([snapshot(prior)])
+        store.drain({'github': Sink(), 'notion': Sink(fail=True)}, limit=1)
+        before = {table: store.db.execute('SELECT * FROM ' + table).fetchall()
+                  for table in ('pending', 'receipts', 'held')}
+        edited = dict(note('3'), content='new')
+        observed = [dict(baseline, generation_status='completed'), note('2'), edited]
+        source = GetSource(CursorAPI(observed))
+        selector = IncrementalSelector(store, window=True)
+        items = source.scan_window(selector, recent_floor='2026-11-20')
+        _, _, deferred = admit_window(selector, source, items, 1, '2026-11-20')
+        self.assertEqual(deferred, 0)
+        self.assertEqual(dict(store.db.execute('SELECT id,version FROM inventory')),
+                         {n['note_id']: snapshot(n)['version'] for n in (baseline, prior, edited)})
+        self.assertEqual(dict(store.db.execute('SELECT id,summary_hash FROM source_summaries')),
+                         {n['note_id']: digest(n) for n in observed})
+        self.assertEqual(store.db.execute("SELECT * FROM pending WHERE id='2'").fetchall(), before['pending'])
+        for table in ('receipts', 'held'):
+            self.assertEqual(store.db.execute('SELECT * FROM ' + table).fetchall(), before[table])
+        self.assertEqual(store.pending_count(), 2)
+        self.assertEqual(store.get('incremental_source_v1')['deferred_ids'], [])
+
     def test_recent_new_revision_and_old_cursor_both_progress_with_backlog(self):
         from incremental_source import admit_window
         store = Store(':memory:')
@@ -117,13 +144,12 @@ class AdmissionTests(unittest.TestCase):
         selector = IncrementalSelector(store,window=True)
         source = GetSource(CursorAPI(rows))
         items = source.scan_window(selector,recent_floor='2026-11-20')
-        active, new_holds, priority, deferred = admit_window(selector, source, items, 4, '2026-11-20')
-        self.assertEqual(priority, '99')
+        active, new_holds, deferred = admit_window(selector, source, items, 4, '2026-11-20')
         self.assertEqual((len(active), len(new_holds), deferred), (2,0,5))
         self.assertIn('99', {item['id'] for item in active})
-        store.drain({'github': Sink(),'notion': Sink()},limit=4,priority_id=priority)
+        store.drain({'github': Sink(),'notion': Sink()},limit=4,recent_floor='2026-11-20')
         self.assertTrue(store.receipt('notion','99'))
-        self.assertEqual(store.get('drain_cursor_v1'),3)
+        self.assertEqual(store.get('drain_cursors_v2')['backlog'],3)
         self.assertEqual(len(store.get('incremental_source_v1')['deferred_ids']),5)
         self.assertEqual(store.pending_count(), 5)
 
@@ -141,11 +167,11 @@ class AdmissionTests(unittest.TestCase):
         source = GetSource(CursorAPI(rows))
         items = source.scan_window(selector,recent_floor='2026-11-20')
         with patch('incremental_source.ADMISSION_COMPRESSED_LIMIT', 18000):
-            active, _, priority, deferred = admit_window(selector,source,items,2,'2026-11-20')
-        self.assertEqual(([item['id'] for item in active],priority,deferred), (['91'],'91',1))
+            active, _, deferred = admit_window(selector,source,items,2,'2026-11-20')
+        self.assertEqual(([item['id'] for item in active],deferred), (['91'],1))
         self.assertEqual(store.get('incremental_source_v1')['deferred_ids'],['90'])
         self.assertIsNone(store.db.execute("SELECT 1 FROM inventory WHERE id='90'").fetchone())
-        store.drain({'github':Sink(),'notion':Sink()},limit=4,priority_id=priority)
+        store.drain({'github':Sink(),'notion':Sink()},limit=4,recent_floor='2026-11-20')
         self.assertEqual(store.pending_count(),0)
 
 

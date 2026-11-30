@@ -44,6 +44,11 @@ The Get workflow uses its own concurrency group; the private state CAS lease rem
 The pre-existing private state branch must be dedicated to this namespace and
 must differ from the data/default branch. A single conditional Contents update
 keeps its lease and full compressed SQLite checkpoint together across runners.
+On restore the worker downloads and checks the complete checkpoint. After an
+update it verifies the remote commit, parent, and tree entry against the exact
+local bytes. A confirmed GitHub rate limit can trigger one conditional retry
+after the requested delay and a readback of the unchanged commit and file.
+Permission denials and uncertain writes are never blindly replayed.
 Other writers must not modify this state file. Head and parent checks additionally
 freeze publication if unrelated branch changes race the update. No timeout permits lease
 stealing. Before external writes, checkpoint failures freeze the entire runner.
@@ -60,8 +65,11 @@ checkpoint and records the proof; local CLI owners cannot automatically take ove
   on a private copy, reserving 512 KiB of the 8 MiB cap for receipts and intents.
   Larger revisions can be deferred while smaller ones and the existing queue
   proceed. Inspect `source_capacity_deferred` for the number postponed this run.
-  A newly seen note from the recent window gets one delivery slot in multi-item
-  batches, alongside the existing round-robin queue.
+  The worker alternates recent and older queued notes. Each group resumes at its
+  saved position even across one-item batches, and revisions of one note stay
+  in order. After 45 minutes the worker stops starting queued revisions and saves
+  time for publishing the index and releasing its lease. The report identifies
+  deferred deliveries and the next run resumes the queue.
   Selected summary hashes and audit progress commit with inventory/outbox only
   after the complete scan. Deferred changes persist. Detail-only edits are eventually
   discovered by rotation, not guaranteed within one hour. Baseline explicitly reads
@@ -69,7 +77,10 @@ checkpoint and records the proof; local CLI owners cannot automatically take ove
   Incomplete source notes remain private evidence, separate from delivery receipts.
 - Content fingerprints ignore only the complete `Expires`, `OSSAccessKeyId`,
   `Signature` trio on verified HTTPS `mediacdn.umiwi.com` attachment URLs. All other
-  fields and query parameters count. Original JSON is never normalized or discarded.
+  fields and query parameters count. Incremental intake also accepts the existing
+  version when the sole remaining difference is an absent versus completed
+  generation status. Stored versions, original JSON and earlier receipts retain
+  their exact identities. Notes already queued still require delivery evidence.
 - Full source JSON is retained; a Markdown mirror under the configured Raw prefix
   preserves the source body and recording transcript without rewriting them. Its
   first useful title names a stable file inside the ID directory; later titles

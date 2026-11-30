@@ -1,18 +1,45 @@
 """Fixed-origin JSON/multipart transport; credentials never reach media downloads."""
-import hashlib,json,os,secrets,urllib.error,urllib.parse,urllib.request
+import hashlib,json,math,os,secrets,time,urllib.error,urllib.parse,urllib.request
 from core import NoRedirect,Hold,canonical
-from retry import HTTPFailure,TransportFailure
+from retry import GitHubRateLimit,HTTPFailure,TransportFailure,retry_after_seconds
 from assets import AssetTransport,AssetArchive
+
+def github_rate_delay(error):
+    headers = error.headers or {}
+    advised = retry_after_seconds(headers.get('Retry-After'))
+    exhausted = headers.get('X-RateLimit-Remaining') == '0'
+    reset = headers.get('X-RateLimit-Reset', '')
+    if exhausted and reset.isascii() and reset.isdigit() and len(reset) <= 12:
+        advised = max(advised or 0, math.ceil(int(reset) - time.time()))
+    if error.code == 429 or exhausted or advised is not None:
+        return max(1, math.ceil(advised)) if advised is not None else 60
+    try:
+        message = json.loads(error.read(8192)).get('message', '')
+    except (ValueError, AttributeError, OSError):
+        message = ''
+    if isinstance(message, str) and any(term in message.lower() for term in
+                                        ('secondary rate limit', 'api rate limit exceeded')):
+        return 60
+    return None
+
 
 class HTTP:
     def __init__(self,host,headers,*,max_response=144*1024*1024,use_proxy=False):
         if host not in ('https://openapi.biji.com','https://api.github.com','https://api.notion.com'):
             raise Hold('unapproved_host')
         self.host,self.headers,self.max_response=host,headers,max_response
+        self.github_cooldown_until = 0
         self.opener=urllib.request.build_opener(*(([NoRedirect()]) if use_proxy else [urllib.request.ProxyHandler({}),NoRedirect()]))
     def _send(self,method,path,data=None,content_type='application/json'):
         if not isinstance(path,str) or not path.startswith('/') or path.startswith('//') or any(ord(c)<32 for c in path) or '#' in path:
             raise Hold('invalid_path')
+        if self.github_cooldown_until:
+            remaining = self.github_cooldown_until - time.monotonic()
+            if remaining > 90:
+                raise GitHubRateLimit(429, str(math.ceil(remaining)))
+            if remaining > 0:
+                time.sleep(remaining)
+            self.github_cooldown_until = 0
         req=urllib.request.Request(self.host+path,data=data,method=method,headers={**self.headers,'Content-Type':content_type})
         try:
             with self.opener.open(req,timeout=60) as response:
@@ -20,7 +47,14 @@ class HTTP:
                 if len(raw)>self.max_response:raise Hold('response_too_large')
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            status=exc.code;delay=exc.headers.get('Retry-After') if exc.headers else None;exc.close()
+            status = exc.code
+            delay = exc.headers.get('Retry-After') if exc.headers else None
+            with exc:
+                if self.host == 'https://api.github.com' and status in (403, 429):
+                    seconds = github_rate_delay(exc)
+                    if seconds is not None:
+                        self.github_cooldown_until = time.monotonic() + seconds
+                        raise GitHubRateLimit(status, str(seconds)) from None
             if status==404 and method=='GET':return None
             raise HTTPFailure(status,delay) from None
         except (urllib.error.URLError,TimeoutError,OSError):raise TransportFailure() from None

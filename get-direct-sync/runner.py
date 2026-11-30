@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta
@@ -14,14 +15,14 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from assets import AssetArchive, AssetTransport, asset_references
-from core import CheckpointFailure, GetSource, Hold, Store, identity, requires_binary_assets, snapshot
+from core import CheckpointFailure, GetSource, Hold, Store, identity, requires_binary_assets, same_observed_version, snapshot
 from incremental_source import IncrementalSelector, admit_window, record_source_holds
 from live_http import HTTP, NotionDownload, PacedHTTP
 from media_delivery import GitHubMedia, NotionMedia, manifest_assets, read_asset_bytes
 from notion_sink import NotionSink
 from notion_projection import ProjectedNotionSink
 from remote_state import RemoteState
-from retry import HTTPFailure, RetryStopped, TransportFailure
+from retry import GitHubRateLimit, HTTPFailure, RetryStopped, TransportFailure
 from vault_sink import VaultGitHubSink
 from source_index import publish as publish_source_index
 from reviewed_history import (clock_parent, plan_at_head, verify_clock, candidates,
@@ -164,7 +165,7 @@ class ManifestCache:
         if not result or result.get('success') is not True:
             raise Hold('asset_refresh_source_invalid')
         fresh = snapshot(result.get('data', {}).get('note', {}))
-        if fresh['id'] != s['id'] or fresh['version'] != s['version']:
+        if fresh['id'] != s['id'] or not same_observed_version(fresh, s['version']):
             raise Hold('asset_refresh_revision_changed')
         manifest = self.archive.archive_snapshot(fresh)
         original = {ref['field']: hashlib.sha256(ref['url'].encode()).hexdigest()
@@ -172,6 +173,8 @@ class ManifestCache:
         for asset in manifest_assets(fresh, manifest):
             asset['retrieval_url_sha256'] = asset['source_url_sha256']
             asset['source_url_sha256'] = original[asset['source_field']]
+        # The refreshed URL only supplies bytes for the originally queued revision.
+        manifest['source_version'] = s['version']
         return manifest
 
     def _restore(self, s, manifest):
@@ -310,7 +313,8 @@ def reviewed_revisions(store, requested, batch_size, paused_ids):
 
 def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=None,
             review='', publish_large=None, hourly_env=None, monotonic=time.monotonic):
-    deadline = monotonic() + (45 * 60 if mode == 'history' else RUNTIME_SECONDS)
+    started = monotonic()
+    deadline = started + (45 * 60 if mode == 'history' else RUNTIME_SECONDS)
     maximum = 25 if mode == 'history' else 10
     if mode not in MODES or type(batch_size) is not int or not 1 <= batch_size <= maximum:
         raise Hold('runner_arguments_invalid')
@@ -344,7 +348,10 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                 raise Hold('baseline_required')
             store.bind(cfg)
             observed, selected, source_holds, new_source_holds = 0, 0, [], []
-            priority_id, capacity_deferred = None, 0
+            capacity_deferred = 0
+            floor = None
+            if cfg['scope'] == 'production' and mode in ('sync', 'drain'):
+                floor = (datetime.now(ZoneInfo('Asia/Shanghai')).date() - timedelta(days=7)).isoformat()
             policy = store.get('sync_policy') or {'paused_ids': []}
             paused_ids = policy.get('paused_ids')
             if (not isinstance(paused_ids, list) or len(paused_ids) > 10000 or
@@ -378,7 +385,6 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                         chosen.add(sid);return True
                 source=GetSource(get_http)
                 if windowed:
-                    floor = (datetime.now(ZoneInfo('Asia/Shanghai')).date() - timedelta(days=7)).isoformat()
                     snapshots = source.scan_window(selector, recent_floor=floor, on_note_hold=stage_source_hold)
                 else:
                     snapshots = source.scan(on_note_hold=stage_source_hold, select_note=selector)
@@ -392,7 +398,7 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                         if not complete(store, s) and adapter.pages(s['id']):
                             raise Hold('reviewed_destination_changed')
                 if windowed:
-                    snapshots, new_source_holds, priority_id, capacity_deferred = admit_window(
+                    snapshots, new_source_holds, capacity_deferred = admit_window(
                         selector, source, snapshots, batch_size, floor)
                 else:
                     new_source_holds = record_source_holds(store, snapshots, staged_holds)
@@ -434,7 +440,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                 user_work_waiting = store.pending_count() > 0
                 preserve = cfg['scope'] == 'production'
                 counts = store.drain(sinks, limit=batch_size, paused_ids=paused_ids, preserve_existing=preserve,
-                                     priority_id=priority_id)
+                                     recent_floor=floor,
+                                     can_start=lambda: monotonic() < started + 45 * 60)
                 preserved_existing = counts.get('preserved_existing', 0)
                 paused_ids = (store.get('sync_policy') or {}).get('paused_ids', paused_ids)
                 parent_run = clock_parent(hourly_env or {})
@@ -496,6 +503,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                       'pending': store.pending_count(), 'github': counts['github'],
                       'notion': counts['notion'], 'held_reasons': reasons,
                       'inventory_status': index['status'], 'index_summary': index['summary']}
+            if counts.get('time_deferred'):
+                report['delivery_deferred'] = 'time_budget'
             if capacity_deferred:
                 report['source_capacity_deferred'] = capacity_deferred
             if mode in ('sync', 'backfill', 'drain', 'history') and preserved_existing:
@@ -512,7 +521,14 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
             if store is not None:
                 store.db.close()
             if remote.lease is not None:
-                remote.release()
+                original = sys.exc_info()[1]
+                try:
+                    remote.release()
+                except Exception:
+                    if original is None:
+                        raise
+                    # The next worker can verify and recover a completed owner's lease.
+                    original.release_unconfirmed = True
     failed = (report['new_source_holds'] or any(report[name]['held'] for name in ('github', 'notion'))
               or mode == 'history' and report.get('reviewed_history', {}).get('deferred'))
     return report, 2 if failed else 0
@@ -538,12 +554,16 @@ def main(argv=None, environ=None):
         if not re.fullmatch(r'(?:checkpoint_[a-z_]{1,60}|checkpoint_http_[1-5][0-9]{2})', reason):
             reason = 'checkpoint_failed'
         report, status = {'phase': 'held', 'held_reasons': {reason: 1}}, 1
+        if getattr(error, 'release_unconfirmed', False):
+            report['lease_release_unconfirmed'] = True
         stage = getattr(error, 'stage', None)
         if stage in ('context', 'read_repository', 'read_ref', 'read_commit', 'read_tree', 'read_blob',
                      'write_blob', 'write_tree', 'write_commit', 'write_ref', 'confirm_ref',
                      'verify_readback', 'sqlite_backup', 'compress_checkpoint', 'read_expected_tree',
                      'check_publish_ref', 'write_contents', 'verify_contents_blob', 'verify_contents_parent'):
             report['checkpoint_stage'] = stage
+    except GitHubRateLimit:
+        report, status = {'phase': 'held', 'held_reasons': {'github_rate_limit': 1}}, 1
     except Exception:
         report, status = {'phase': 'held', 'held_reasons': {'runtime_held': 1}}, 1
     print(json.dumps(report, sort_keys=True))

@@ -14,7 +14,7 @@ from unittest.mock import patch
 from core import CheckpointFailure, Hold, Store, canonical, snapshot
 from remote_state import RemoteState, STATE_FILE, git_blob_sha, unpack_checkpoint
 from test_core import Sink, note
-from retry import HTTPFailure, TransportFailure
+from retry import GitHubRateLimit, HTTPFailure, TransportFailure
 
 
 class GitStateFake:
@@ -527,7 +527,55 @@ class CheckpointDiagnosticTests(unittest.TestCase):
         self.assertEqual(sum('/git/trees/' in path for method,path,_ in calls), 1)
         self.assertEqual(sum('/git/commits/' in path for method,path,_ in calls), 1)
         self.assertEqual(sum(method=='PUT' for method,_,_ in calls), 1)
+        self.assertFalse(any('/git/blobs/' in path for _,path,_ in calls))
         self.assertIsNotNone(self.git.document()['checkpoint'])
+
+    def test_explicit_throttle_replays_only_the_identical_conditional_write(self):
+        state, db = self.prepared()
+        original = self.git.request
+        puts = []
+        def request(method, path, body=None):
+            if method == 'PUT':
+                puts.append(body)
+                if len(puts) == 1:
+                    raise GitHubRateLimit(403, '1')
+            return original(method, path, body)
+        with patch.object(self.git, 'request', request):
+            state.checkpoint(db)
+        self.assertEqual(len(puts), 2)
+        self.assertEqual(puts[0], puts[1])
+        self.assertIn('sha', puts[0])
+        self.assertIsNotNone(self.git.document()['checkpoint'])
+
+    def test_explicit_throttle_after_commit_is_reconciled_once(self):
+        state, db = self.prepared()
+        original = self.git.request
+        puts = []
+        def request(method, path, body=None):
+            result = original(method, path, body)
+            if method == 'PUT':
+                puts.append(body)
+                raise GitHubRateLimit(429, '1')
+            return result
+        with patch.object(self.git, 'request', request):
+            state.checkpoint(db)
+        self.assertEqual(len(puts), 1)
+        self.assertIsNotNone(self.git.document()['checkpoint'])
+
+    def test_persistent_throttling_stops_after_one_conditional_retry(self):
+        state, db = self.prepared()
+        original = self.git.request
+        puts = []
+        def request(method, path, body=None):
+            if method == 'PUT':
+                puts.append(body)
+                raise GitHubRateLimit(403, '1')
+            return original(method, path, body)
+        with patch.object(self.git, 'request', request), self.assertRaises(CheckpointFailure) as caught:
+            state.checkpoint(db)
+        self.assertEqual(len(puts), 2)
+        self.assertEqual(caught.exception.reason, 'checkpoint_github_rate_limit')
+        self.assertIsNone(self.git.document()['checkpoint'])
 
     def test_transient_old_head_readback_reconciles_without_second_write(self):
         state, db = self.prepared()

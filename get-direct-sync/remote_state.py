@@ -21,7 +21,7 @@ import urllib.parse
 import zlib
 
 from core import CheckpointFailure, Hold, canonical
-from retry import HTTPFailure, RetryStopped, TransportFailure
+from retry import GitHubRateLimit, HTTPFailure, RetryStopped, TransportFailure
 
 MAX_COMPRESSED = 8 * 1024 * 1024
 MAX_RAW = 128 * 1024 * 1024
@@ -42,6 +42,8 @@ def _checkpoint_reason(error):
     """Only trusted exception types and fixed local codes may reach public logs."""
     if isinstance(error, _UnconfirmedContents):
         return error.checkpoint_reason
+    if isinstance(error, GitHubRateLimit):
+        return 'checkpoint_github_rate_limit'
     if isinstance(error, HTTPFailure) and type(error.status) is int and 100 <= error.status <= 599:
         return 'checkpoint_http_' + str(error.status)
     if isinstance(error, (TransportFailure, TimeoutError)):
@@ -133,7 +135,7 @@ class RemoteState:
             ref = self._request(stage, 'GET', path)
         return ref
 
-    def _read(self, *, reuse_verified=False):
+    def _read(self, *, reuse_verified=False, expected_blob=None, expected_document=None):
         repo = self._request('read_repository', 'GET', self.prefix)
         if not repo or repo.get('private') is not True or repo.get('default_branch') == self.branch:
             raise Hold('private_state_branch_required')
@@ -161,27 +163,31 @@ class RemoteState:
         if len(entries) != 1 or entries[0].get('type') != 'blob' or entries[0].get('mode') != '100644':
             raise Hold('remote_state_file_invalid')
         entry = entries[0]
-        blob = self._request('read_blob', 'GET', self.prefix + '/git/blobs/' + entry['sha'])
-        try:
-            if blob.get('encoding') != 'base64':
-                raise Hold('remote_state_blob_invalid')
-            raw = base64.b64decode(blob['content'].replace('\n', ''), validate=True)
-            if len(raw) > MAX_COMPRESSED * 4 // 3 + 32768 or git_blob_sha(raw) != entry['sha'] or blob.get('sha') != entry['sha']:
-                raise Hold('remote_state_blob_invalid')
-            doc = json.loads(raw)
-        except Hold:
-            raise
-        except Exception:
-            raise Hold('remote_state_blob_invalid') from None
-        if (doc.get('schema') != SCHEMA or doc.get('binding') != self.binding or
-                set(doc) != {'schema', 'binding', 'lease', 'checkpoint'}):
-            raise Hold('remote_state_binding_mismatch')
-        lease = doc['lease']
-        if lease is not None and (not isinstance(lease, dict) or set(lease) != {'owner', 'lease_id'} or
-                                  not isinstance(lease['owner'], str) or
-                                  not isinstance(lease['lease_id'], str)):
-            raise Hold('remote_state_lease_invalid')
-        unpack_checkpoint(doc['checkpoint'])
+        # The independently fetched tree names the exact Git object computed from our bytes.
+        if entry['sha'] == expected_blob and expected_document is not None:
+            doc = deepcopy(expected_document)
+        else:
+            blob = self._request('read_blob', 'GET', self.prefix + '/git/blobs/' + entry['sha'])
+            try:
+                if blob.get('encoding') != 'base64':
+                    raise Hold('remote_state_blob_invalid')
+                raw = base64.b64decode(blob['content'].replace('\n', ''), validate=True)
+                if len(raw) > MAX_COMPRESSED * 4 // 3 + 32768 or git_blob_sha(raw) != entry['sha'] or blob.get('sha') != entry['sha']:
+                    raise Hold('remote_state_blob_invalid')
+                doc = json.loads(raw)
+            except Hold:
+                raise
+            except Exception:
+                raise Hold('remote_state_blob_invalid') from None
+            if (doc.get('schema') != SCHEMA or doc.get('binding') != self.binding or
+                    set(doc) != {'schema', 'binding', 'lease', 'checkpoint'}):
+                raise Hold('remote_state_binding_mismatch')
+            lease = doc['lease']
+            if lease is not None and (not isinstance(lease, dict) or set(lease) != {'owner', 'lease_id'} or
+                                      not isinstance(lease['owner'], str) or
+                                      not isinstance(lease['lease_id'], str)):
+                raise Hold('remote_state_lease_invalid')
+            unpack_checkpoint(doc['checkpoint'])
         self._pinned_state = (head, tree_sha, entry['sha'], parents)
         self._verified_document = deepcopy(doc)
         return head, tree_sha, doc
@@ -211,19 +217,24 @@ class RemoteState:
                    'content': base64.b64encode(body).decode()}
         if previous_blob is not None:
             payload['sha'] = previous_blob
-        update_error, response = None, None
-        try:
-            response = self._request('write_contents', 'PUT', self.prefix + '/contents/' + STATE_FILE, payload)
-        except Exception as error:
-            update_error = error
-        # A one-shot write is never retried, including when its response is lost.
-        current, current_tree, readback = self._read()
-        # GitHub may briefly serve the pre-write ref; only repeat reads of that exact head.
-        for delay in (1, 2, 4):
-            if current != head:
+        for attempt in range(2):
+            update_error, response = None, None
+            try:
+                response = self._request('write_contents', 'PUT', self.prefix + '/contents/' + STATE_FILE, payload)
+            except Exception as error:
+                update_error = error
+            # A change of head, even after a lost response, must be reconciled before another write.
+            for delay in (0, 1, 2, 4):
+                if delay:
+                    time.sleep(delay)
+                current, current_tree, readback = self._read(reuse_verified=True, expected_blob=expected_blob,
+                                                            expected_document=doc)
+                if current != head:
+                    break
+            # Only an explicit rejection with the identical old commit and file can be replayed.
+            if (attempt or not isinstance(update_error, GitHubRateLimit) or not previous_blob or
+                    current != head or self._pinned_state[:3] != (head, tree_sha, previous_blob)):
                 break
-            time.sleep(delay)
-            current, current_tree, readback = self._read()
         self._stage = 'verify_readback'
         if update_error is not None:
             if current == head or readback != doc:
@@ -410,7 +421,7 @@ class RemoteState:
     def release(self):
         if self.lease is None:
             raise Hold('remote_state_not_owned')
-        head, tree, doc = self._read()
+        head, tree, doc = self._read(reuse_verified=True)
         if doc['lease'] != self.lease:
             raise Hold('remote_state_release_not_owner')
         doc['lease'] = None

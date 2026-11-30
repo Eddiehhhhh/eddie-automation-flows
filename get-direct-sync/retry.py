@@ -26,6 +26,10 @@ class HTTPFailure(RuntimeError):
         self.retry_after = retry_after if isinstance(retry_after, str) and len(retry_after) <= 256 else None
         super().__init__('http_' + str(status))
 
+class GitHubRateLimit(HTTPFailure):
+    """A GitHub rejection explicitly identified as throttling."""
+    pass
+
 class TransportFailure(RuntimeError):
     def __init__(self):
         super().__init__('transport_uncertain')
@@ -107,7 +111,7 @@ class RetryTransport:
                         # Including a write rejected by rate limiting: reconciliation
                         # belongs to the sink; no automatic second write is issued.
                         raise
-                    if isinstance(error, HTTPFailure) and error.status not in _TRANSIENT:
+                    if isinstance(error, HTTPFailure) and error.status not in _TRANSIENT and not isinstance(error, GitHubRateLimit):
                         raise
                     if attempts >= self.max_attempts:
                         raise RetryStopped('attempt_limit', attempts) from None
@@ -120,7 +124,9 @@ class RetryTransport:
                     advised = retry_after_seconds(error.retry_after, self.wall_time()) if isinstance(error, HTTPFailure) else None
                     if advised is not None:
                         # Never cap a server's longer Retry-After and retry too soon.
-                        if advised > self.max_delay or advised >= remaining:
+                        if isinstance(error, GitHubRateLimit) and advised >= remaining:
+                            raise
+                        if advised >= remaining or advised > self.max_delay and not isinstance(error, GitHubRateLimit):
                             raise RetryStopped('server_delay_exceeds_budget', attempts) from None
                         delay = max(delay, advised)
                     if delay >= remaining:

@@ -458,6 +458,25 @@ class Tests(unittest.TestCase):
         self.assertIsNone(self.github.document()['lease'])
         self.assertEqual(self.ghtext.calls, [])
 
+    def test_cleanup_failure_preserves_stop_reason(self):
+        failure = CheckpointFailure('state_checkpoint_failed')
+        with patch('runner.Store', side_effect=failure), \
+                patch('runner.RemoteState.release', side_effect=Hold('release_failed')), \
+                self.assertRaises(CheckpointFailure) as caught:
+            self.run_mode('baseline')
+        self.assertIs(caught.exception, failure)
+        self.assertTrue(failure.release_unconfirmed)
+
+    def test_time_budget_stops_before_writing_the_next_note(self):
+        self.baseline()
+        self.source.notes = [snapshot(note('100')), snapshot(note('101'))]
+        report, status = runner.execute(self.cfg, 'sync', 2, object(), self.github, object(),
+                                        monotonic=iter([0, 45 * 60]).__next__)
+        self.assertEqual((status, report['delivery_deferred'], report['pending']), (0, 'time_budget', 2))
+        self.assertFalse(self.ghtext.calls)
+        resumed, status = self.run_mode('drain', 2)
+        self.assertEqual((status, resumed['pending']), (0, 0))
+
     def test_checkpoint_reason_survives_freeze_and_is_safely_reported(self):
         failure = CheckpointFailure('private exception message')
         failure.reason = 'checkpoint_remote_state_readback_mismatch'
@@ -610,6 +629,7 @@ class ManifestRecoveryTests(unittest.TestCase):
         base = 'https://mediacdn.umiwi.com/test.ogg?Expires='
         old['attachments'] = [{'url': base + '1&OSSAccessKeyId=key&Signature=old', 'type': 'audio'}]
         fresh = copy.deepcopy(old)
+        fresh['generation_status'] = 'completed'
         fresh['attachments'][0]['url'] = base + '2&OSSAccessKeyId=key&Signature=fresh'
         class Expiring(Transport):
             def open(self, url):
