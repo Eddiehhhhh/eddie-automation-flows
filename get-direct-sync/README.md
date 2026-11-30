@@ -54,8 +54,14 @@ checkpoint and records the proof; local CLI owners cannot automatically take ove
 
 ## Data and recovery
 
-- Get list pagination is complete each scan. Routine sync reads at most 100 details:
-  changed summaries first, with 25 places reserved for rotating detail audits.
+- Production sync reads recent and rotating summary pages and at most 100 details.
+  A batch admits up to its delivery budget, or half that budget (at least one)
+  when a full batch is already waiting. It tests the proposed SQLite checkpoint
+  on a private copy, reserving 512 KiB of the 8 MiB cap for receipts and intents.
+  Larger revisions can be deferred while smaller ones and the existing queue
+  proceed. Inspect `source_capacity_deferred` for the number postponed this run.
+  A newly seen note from the recent window gets one delivery slot in multi-item
+  batches, alongside the existing round-robin queue.
   Selected summary hashes and audit progress commit with inventory/outbox only
   after the complete scan. Deferred changes persist. Detail-only edits are eventually
   discovered by rotation, not guaranteed within one hour. Baseline explicitly reads

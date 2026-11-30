@@ -273,7 +273,7 @@ class Store:
             self.db.execute('DELETE FROM pending WHERE id=?', (nid,))
         self._checkpoint()
 
-    def drain(self,sinks,limit=None,paused_ids=(),*,preserve_existing=False):
+    def drain(self,sinks,limit=None,paused_ids=(),*,preserve_existing=False,priority_id=None):
         self._ready()
         if set(sinks)!={'github','notion'}:raise Hold('both_sinks_required')
         counts={k:{'verified':0,'held':0} for k in sinks}
@@ -288,6 +288,11 @@ class Store:
             cursor=self.get('drain_cursor_v1') or 0
             groups=sorted(queues.values(),key=lambda q:q[0][0])
             groups=[q for q in groups if q[0][0]>cursor]+[q for q in groups if q[0][0]<=cursor]
+            # One newly discovered note can share a run with the old FIFO cursor.
+            if priority_id in queues and (limit > 1 or len(groups) == 1):
+                priority = queues[priority_id]
+                groups.remove(priority)
+                groups.insert(0, priority)
             rows=[]
             while groups:
                 rows.extend(q.pop(0) for q in groups)

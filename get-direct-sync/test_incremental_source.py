@@ -105,4 +105,48 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.store.pending_count(), 0)
 
 
+
+class AdmissionTests(unittest.TestCase):
+    def test_recent_new_revision_and_old_cursor_both_progress_with_backlog(self):
+        from incremental_source import admit_window
+        store = Store(':memory:')
+        seed(store, [])
+        store.accept([snapshot(note(str(i))) for i in range(1, 8)])
+        rows = [dict(note(str(i)),created_at='2026-01-01') for i in range(20, 26)]
+        rows.append(dict(note('99'),created_at='2026-11-25'))
+        selector = IncrementalSelector(store,window=True)
+        source = GetSource(CursorAPI(rows))
+        items = source.scan_window(selector,recent_floor='2026-11-20')
+        active, new_holds, priority, deferred = admit_window(selector, source, items, 4, '2026-11-20')
+        self.assertEqual(priority, '99')
+        self.assertEqual((len(active), len(new_holds), deferred), (2,0,5))
+        self.assertIn('99', {item['id'] for item in active})
+        store.drain({'github': Sink(),'notion': Sink()},limit=4,priority_id=priority)
+        self.assertTrue(store.receipt('notion','99'))
+        self.assertEqual(store.get('drain_cursor_v1'),3)
+        self.assertEqual(len(store.get('incremental_source_v1')['deferred_ids']),5)
+        self.assertEqual(store.pending_count(), 5)
+
+    def test_oversized_revision_is_deferred_while_smaller_one_and_old_work_advance(self):
+        import base64, os
+        from unittest.mock import patch
+        from incremental_source import admit_window
+        store = Store(':memory:')
+        seed(store, [])
+        old = snapshot(note('1'))
+        store.accept([old, snapshot(note('2'))])
+        rows = [dict(note('90',text=base64.b64encode(os.urandom(40960)).decode()),created_at='2026-11-25'),
+                dict(note('91'),created_at='2026-11-24')]
+        selector = IncrementalSelector(store,window=True)
+        source = GetSource(CursorAPI(rows))
+        items = source.scan_window(selector,recent_floor='2026-11-20')
+        with patch('incremental_source.ADMISSION_COMPRESSED_LIMIT', 18000):
+            active, _, priority, deferred = admit_window(selector,source,items,2,'2026-11-20')
+        self.assertEqual(([item['id'] for item in active],priority,deferred), (['91'],'91',1))
+        self.assertEqual(store.get('incremental_source_v1')['deferred_ids'],['90'])
+        self.assertIsNone(store.db.execute("SELECT 1 FROM inventory WHERE id='90'").fetchone())
+        store.drain({'github':Sink(),'notion':Sink()},limit=4,priority_id=priority)
+        self.assertEqual(store.pending_count(),0)
+
+
 if __name__=='__main__':unittest.main()
