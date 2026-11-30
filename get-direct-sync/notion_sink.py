@@ -71,6 +71,7 @@ class NotionSink:
             prop = properties.get(name)
             if not isinstance(prop, dict) or prop.get('type') != expected_type:
                 raise Hold('notion_database_property_type_mismatch')
+        return database
 
     def pages(self, source_id):
         body = {'filter': {'property': self.idprop, 'rich_text': {'equals': source_id}}, 'page_size': 100}

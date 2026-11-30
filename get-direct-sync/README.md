@@ -213,3 +213,31 @@ contract. An older verified Get version may have its heading relabeled
 Approved targeted historical labels for existing attachment toggles keep
 the original media block and verified bytes. A same-version retry reuses
 the existing blocks; it does not retrofit pages in bulk. Missing or unexpectedly edited managed content still stops the item.
+
+### Already queued Get status-only changes
+
+The worker checks each queued revision independently. If Get only added or
+removed the default completed marker, the worker can reuse a previous delivery
+after reading back its private GitHub files and the owned Notion page, title,
+managed text, projected fields and any hosted attachments. A separately retained
+historical summary stays on the page. New or genuinely edited source data still
+follows the ordinary delivery path. Pending or ambiguous writes resume through
+their original journals.
+
+An accepted equivalence records the observed snapshot fingerprint and the exact
+receipt fingerprints for each destination in the private checkpoint. It removes
+that individual queue row without adding an exact delivered revision. The prior
+checkpoint retains the queued snapshot. The private index shows the observed
+equivalent version alongside GitHub's archived version and Notion's actual
+verified version, including when GitHub had already received the newer snapshot.
+
+A private `sync_policy.notion_trash_pages` map may bind a Get source ID to the
+canonical UUID of its original Notion page after the owner chooses to leave it
+in the trash. Each changed revision still goes to GitHub. The worker checks the
+exact GitHub version and required asset bytes, then confirms the original page
+ID, parent database, Get ID, Sync Owner, trash flag and absence of an active
+replacement. It leaves the page untouched and records a separate disposition
+in the private journal and index. This does not count as dual delivery. A
+regular sync also checks previously preserved pages for restoration and resumes
+normal delivery from the verified source. Missing, inaccessible or conflicting
+pages retain an explicit hold.
