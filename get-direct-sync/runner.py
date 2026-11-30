@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from assets import AssetArchive, AssetTransport, asset_references
 from core import CheckpointFailure, GetSource, Hold, Store, identity, requires_binary_assets, snapshot
-from incremental_source import IncrementalSelector
+from incremental_source import IncrementalSelector, admit_window, record_source_holds
 from live_http import HTTP, NotionDownload, PacedHTTP
 from media_delivery import GitHubMedia, NotionMedia, manifest_assets, read_asset_bytes
 from notion_sink import NotionSink
@@ -344,6 +344,7 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                 raise Hold('baseline_required')
             store.bind(cfg)
             observed, selected, source_holds, new_source_holds = 0, 0, [], []
+            priority_id, capacity_deferred = None, 0
             policy = store.get('sync_policy') or {'paused_ids': []}
             paused_ids = policy.get('paused_ids')
             if (not isinstance(paused_ids, list) or len(paused_ids) > 10000 or
@@ -390,23 +391,11 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                     for s in snapshots:
                         if not complete(store, s) and adapter.pages(s['id']):
                             raise Hold('reviewed_destination_changed')
-                for value in staged_holds:
-                    previous = store.get('source_hold:' + value['id'])
-                    if (previous and previous.get('status') == 'held' and
-                            all(previous.get(k) == value[k] for k in ('version', 'reason'))):
-                        continue
-                    new_source_holds.append(value['id'])
-                    history_key = 'source_hold_history:' + value['id'] + ':' + value['version']
-                    if store.get(history_key) is None:
-                        store.set(history_key, value)
-                    store.set('source_hold:' + value['id'], dict(value, status='held'))
-                for s in snapshots:
-                    current_key = 'source_hold:' + s['id']
-                    previous = store.get(current_key)
-                    if previous and previous.get('status') != 'resolved':
-                        store.set('source_hold_history:' + s['id'] + ':' + previous['version'], previous)
-                        store.set(current_key, {'status': 'resolved', 'version': s['version'],
-                                                'previous_version': previous['version']})
+                if windowed:
+                    snapshots, new_source_holds, priority_id, capacity_deferred = admit_window(
+                        selector, source, snapshots, batch_size, floor)
+                else:
+                    new_source_holds = record_source_holds(store, snapshots, staged_holds)
                 if mode == 'backfill':
                     pending = set(store.db.execute('SELECT id,version FROM pending'))
                     batch = [s for s in snapshots if not complete(store, s)
@@ -416,7 +405,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                     store.accept(batch)
                     store.enqueue(batch)
                 elif mode == 'sync':
-                    selector.commit(source, snapshots)
+                    if not windowed:
+                        selector.commit(source, snapshots)
                     selected = len(snapshots)
                 else:
                     store.accept(snapshots)
@@ -443,7 +433,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                     'notion': CompleteSink('notion', notion_text, notion_media, store, manifests, assets)}
                 user_work_waiting = store.pending_count() > 0
                 preserve = cfg['scope'] == 'production'
-                counts = store.drain(sinks, limit=batch_size, paused_ids=paused_ids, preserve_existing=preserve)
+                counts = store.drain(sinks, limit=batch_size, paused_ids=paused_ids, preserve_existing=preserve,
+                                     priority_id=priority_id)
                 preserved_existing = counts.get('preserved_existing', 0)
                 paused_ids = (store.get('sync_policy') or {}).get('paused_ids', paused_ids)
                 parent_run = clock_parent(hourly_env or {})
@@ -505,6 +496,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                       'pending': store.pending_count(), 'github': counts['github'],
                       'notion': counts['notion'], 'held_reasons': reasons,
                       'inventory_status': index['status'], 'index_summary': index['summary']}
+            if capacity_deferred:
+                report['source_capacity_deferred'] = capacity_deferred
             if mode in ('sync', 'backfill', 'drain', 'history') and preserved_existing:
                 report['preserved_existing_pages'] = preserved_existing
             if history is not None:
