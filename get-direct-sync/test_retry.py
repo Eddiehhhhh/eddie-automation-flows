@@ -1,5 +1,5 @@
 import unittest
-from retry import HTTPFailure, TransportFailure, RetryStopped, RetryTransport, retry_after_seconds
+from retry import GitHubRateLimit, HTTPFailure, TransportFailure, RetryStopped, RetryTransport, retry_after_seconds
 
 class Clock:
     def __init__(self): self.now=0.0; self.delays=[]
@@ -50,6 +50,14 @@ class Tests(unittest.TestCase):
             r=self.setup_transport([HTTPFailure(status),{}])
             with self.assertRaises(HTTPFailure):r.request('GET','/path')
             self.assertEqual(len(self.raw.calls),1)
+    def test_github_throttled_read_respects_server_wait_and_total_budget(self):
+        r=self.setup_transport([GitHubRateLimit(403, '60'),{}])
+        self.assertEqual(r.request('GET','/path'),{})
+        self.assertEqual(self.clock.delays,[60])
+        r=self.setup_transport([GitHubRateLimit(403, '100'),{}])
+        with self.assertRaises(GitHubRateLimit):r.request('GET','/path')
+        self.assertEqual(len(self.raw.calls),1)
+
     def test_attempt_bound(self):
         r=self.setup_transport([HTTPFailure(503)]*4,max_attempts=3)
         with self.assertRaises(RetryStopped) as cm:r.request('GET','/path')
