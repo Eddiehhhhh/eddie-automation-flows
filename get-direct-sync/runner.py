@@ -25,6 +25,8 @@ from remote_state import RemoteState
 from retry import GitHubRateLimit, HTTPFailure, RetryStopped, TransportFailure
 from vault_sink import VaultGitHubSink
 from source_index import publish as publish_source_index
+from verified_equivalence import verify_equivalent
+from notion_trash import recheck_restored, validate_pages
 from reviewed_history import (clock_parent, plan_at_head, verify_clock, candidates,
                               rest_budget_available, RUNTIME_SECONDS, RESERVE_SECONDS)
 
@@ -256,6 +258,8 @@ class CompleteSink:
 
 
 def complete(store, s):
+    if store.verified_equivalence(s['id'], s['version']):
+        return True
     return all((store.receipt(k, s['id']) or {}).get('version') == s['version'] and
                (not requires_binary_assets(s) or (store.receipt(k, s['id']) or {}).get('binary_assets_verified') is True)
                for k in ('github', 'notion'))
@@ -353,6 +357,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
             if cfg['scope'] == 'production' and mode in ('sync', 'drain'):
                 floor = (datetime.now(ZoneInfo('Asia/Shanghai')).date() - timedelta(days=7)).isoformat()
             policy = store.get('sync_policy') or {'paused_ids': []}
+            trash_pages = validate_pages(policy.get('notion_trash_pages', {}))
+            trash_recheck_holds = 0
             paused_ids = policy.get('paused_ids')
             if (not isinstance(paused_ids, list) or len(paused_ids) > 10000 or
                     any(not isinstance(sid, str) or not re.fullmatch('[0-9]+', sid) for sid in paused_ids)):
@@ -378,7 +384,7 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                     chosen=set()
                     def selector(summary):
                         sid=identity(summary)
-                        if len(chosen)>=batch_size or sid in paused_ids or sid in waiting_ids or (sid,inventory.get(sid)) in delivered:return False
+                        if len(chosen)>=batch_size or sid in paused_ids or sid in waiting_ids or (sid,inventory.get(sid)) in delivered or store.verified_equivalence(sid,inventory.get(sid)) or store.trash_disposition(sid,inventory.get(sid)):return False
                         prior=store.get('source_hold:'+sid)
                         if (prior and prior.get('status')=='held'
                             and prior.get('note',{}).get('updated_at')==summary.get('updated_at')):return False
@@ -404,7 +410,7 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                     new_source_holds = record_source_holds(store, snapshots, staged_holds)
                 if mode == 'backfill':
                     pending = set(store.db.execute('SELECT id,version FROM pending'))
-                    batch = [s for s in snapshots if not complete(store, s)
+                    batch = [s for s in snapshots if not complete(store, s) and not store.trash_disposition(s['id'], s['version'])
                              and (s['id'],s['version']) not in pending][:batch_size]
                     selected = len(batch)
                     # Only this reviewed batch advances inventory and enters the outbox.
@@ -437,10 +443,12 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                 sinks = {
                     'github': CompleteSink('github', github_text, github_media, store, manifests, assets),
                     'notion': CompleteSink('notion', notion_text, notion_media, store, manifests, assets)}
+                if mode in ('sync', 'drain') and cfg['scope'] == 'production' and trash_pages:
+                    trash_recheck_holds = recheck_restored(store, sinks, trash_pages, set(paused_ids))
                 user_work_waiting = store.pending_count() > 0
                 preserve = cfg['scope'] == 'production'
                 counts = store.drain(sinks, limit=batch_size, paused_ids=paused_ids, preserve_existing=preserve,
-                                     recent_floor=floor,
+                                     recent_floor=floor, verify_equivalent=verify_equivalent if preserve else None,
                                      can_start=lambda: monotonic() < started + 45 * 60)
                 preserved_existing = counts.get('preserved_existing', 0)
                 paused_ids = (store.get('sync_policy') or {}).get('paused_ids', paused_ids)
@@ -505,6 +513,12 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                       'inventory_status': index['status'], 'index_summary': index['summary']}
             if counts.get('time_deferred'):
                 report['delivery_deferred'] = 'time_budget'
+            if counts.get('notion_trash_preserved'):
+                report['notion_trash_preserved'] = counts['notion_trash_preserved']
+            if trash_recheck_holds:
+                report['notion_trash_recheck_held'] = trash_recheck_holds
+            if counts.get('equivalent_verified'):
+                report['equivalent_verified'] = counts['equivalent_verified']
             if capacity_deferred:
                 report['source_capacity_deferred'] = capacity_deferred
             if mode in ('sync', 'backfill', 'drain', 'history') and preserved_existing:
@@ -529,7 +543,7 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
                         raise
                     # The next worker can verify and recover a completed owner's lease.
                     original.release_unconfirmed = True
-    failed = (report['new_source_holds'] or any(report[name]['held'] for name in ('github', 'notion'))
+    failed = (report['new_source_holds'] or report.get('notion_trash_recheck_held') or any(report[name]['held'] for name in ('github', 'notion'))
               or mode == 'history' and report.get('reviewed_history', {}).get('deferred'))
     return report, 2 if failed else 0
 

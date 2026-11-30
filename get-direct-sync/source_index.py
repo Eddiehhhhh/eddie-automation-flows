@@ -28,9 +28,8 @@ def _checked_target(sink, record, expected_relative):
     return body
 
 
-def _verify_receipt(sink, sid, receipt):
+def read_verified_source(sink, sid, receipt):
     version = receipt['version']
-    _checked_target(sink, receipt['markdown'], receipt['relative_path'])
     source_path = 'get-direct/' + sink.namespace + '/versions/' + sid + '/' + version + '.json'
     raw = _checked_target(sink, receipt.get('source_json'), source_path)
     try:
@@ -42,7 +41,12 @@ def _verify_receipt(sink, sid, receipt):
         raise
     except Exception:
         raise Hold('source_index_receipt_invalid') from None
-    return requires_binary_assets(source)
+    return source
+
+
+def _verify_receipt(sink, sid, receipt):
+    _checked_target(sink, receipt['markdown'], receipt['relative_path'])
+    return requires_binary_assets(read_verified_source(sink, sid, receipt))
 
 
 def _label(value):
@@ -113,7 +117,10 @@ def publish(store, http, cfg):
         github_binary = receipt.get('binary_assets_verified') is True
         notion_binary = notion.get('binary_assets_verified') is True
         metadata = notion.get('projection', {}).get('status')
-        verified = (notion_version == version and (not binary or github_binary and notion_binary)
+        observed = store.db.execute('SELECT version FROM inventory WHERE id=?', (sid,)).fetchone()
+        equivalence = store.verified_equivalence(sid, observed[0]) if observed else None
+        trash = store.trash_disposition(sid, version)
+        verified = (not trash and (notion_version == version or bool(equivalence)) and (not binary or github_binary and notion_binary)
                     and metadata != 'partial')
         both_verified += verified
         notes[sid] = {
@@ -126,6 +133,10 @@ def publish(store, http, cfg):
             'notion_verified_version': notion_version, 'notion_binary_assets_verified': notion_binary,
             'notion_projection_status': metadata, 'status': 'verified' if verified else 'partial',
         }
+        if trash:
+            notes[sid]['status'] = 'notion_in_trash_by_request'
+        if equivalence:
+            notes[sid]['observed_equivalent_version'] = equivalence['observed']
     next_cache = {'schema': CHECK_SCHEMA, 'binding': binding, 'receipts': checks,
                   'audit_after': audited[-1] if audited else after}
     if next_cache != previous:

@@ -235,6 +235,7 @@ class Store:
         with self.db:
             for s in snapshots:
                 if self.db.execute('SELECT 1 FROM delivered WHERE id=? AND version=?',(s['id'],s['version'])).fetchone():continue
+                if self.verified_equivalence(s['id'],s['version']) or self.trash_disposition(s['id'],s['version']):continue
                 old=self.db.execute('SELECT version FROM inventory WHERE id=?',(s['id'],)).fetchone()
                 if old and old[0]!=s['version']:raise Hold('history_snapshot_not_current')
                 receipts=[self.receipt(name,s['id']) or {} for name in ('github','notion')]
@@ -259,6 +260,22 @@ class Store:
     def receipt(self,sink,nid):
         r=self.db.execute('SELECT value FROM receipts WHERE sink=? AND id=?',(sink,nid)).fetchone()
         return json.loads(r[0]) if r else None
+    def verified_equivalence(self, nid, version):
+        if not version:
+            return None
+        proof = self.get('verified_equivalence:' + nid + ':' + version)
+        if proof and proof.get('receipt_hashes') == [digest(self.receipt(k,nid)) for k in ('github','notion')]:
+            return proof
+        return None
+
+    def trash_disposition(self, nid, version):
+        proof = self.get('notion_trash:' + nid)
+        if (proof and proof.get('version') == version
+                and proof.get('github_receipt_sha256') == digest(self.receipt('github', nid))
+                and (self.get('sync_policy') or {}).get('notion_trash_pages', {}).get(nid) == proof['page_id']):
+            return proof
+        return None
+
     def pending_count(self):return self.db.execute('SELECT count(*) FROM pending').fetchone()[0]
     def _held(self,name,nid,version,error):
         reason='unexpected_sink_failure'
@@ -276,7 +293,7 @@ class Store:
             'snapshot_exceeds_validated_limit','asset_url_not_allowed','asset_address_not_public',
             'asset_size_limit','asset_time_limit','asset_length_mismatch','asset_hash_mismatch',
             'media_embedded_coverage_unverified','media_embedded_image_unverified','media_notion_unsupported_mime',
-            'transport_uncertain','retry_attempt_limit','retry_elapsed_budget','retry_server_delay_exceeds_budget'}
+            'equivalent_readback_failed','trash_readback_failed','transport_uncertain','retry_attempt_limit','retry_elapsed_budget','retry_server_delay_exceeds_budget'}
         if message in safe_reasons or re.fullmatch('http_[1-5][0-9]{2}',message):reason=message
         row=self.db.execute('SELECT reason FROM held WHERE sink=? AND id=? AND version=?',(name,nid,version)).fetchone()
         if row and row[0]==reason:return
@@ -305,12 +322,12 @@ class Store:
             if group:
                 active.append(group)
 
-    def drain(self,sinks,limit=None,paused_ids=(),*,preserve_existing=False,recent_floor=None,can_start=None):
+    def drain(self,sinks,limit=None,paused_ids=(),*,preserve_existing=False,recent_floor=None,can_start=None,verify_equivalent=None):
         self._ready()
         if set(sinks)!={'github','notion'}:raise Hold('both_sinks_required')
         counts={k:{'verified':0,'held':0} for k in sinks}
         if limit is not None and (type(limit) is not int or limit<0):raise Hold('invalid_drain_limit')
-        blocked=set();attempted=0;preserved=0
+        blocked=set();attempted=0;preserved=0;equivalent_count=0
         paused=set(map(str,paused_ids))
         rows=[row for row in self.db.execute('SELECT rowid,id,version,snapshot FROM pending ORDER BY rowid').fetchall() if row[1] not in paused]
         if limit is not None:
@@ -335,6 +352,8 @@ class Store:
             pairs = zip_longest(self._round_robin(lanes[first], progress[first]),
                                 self._round_robin(lanes[second], progress[second]))
             rows = (row for pair in pairs for row in pair if row is not None)
+        trash_pages = (self.get('sync_policy') or {}).get('notion_trash_pages', {}) if preserve_existing else {}
+        trashed_count = 0
         time_deferred = False
         for rowid,nid,version,raw in rows:
             if limit is not None and attempted>=limit:break
@@ -344,15 +363,25 @@ class Store:
                 break
             attempted+=1
             s=json.loads(raw)
+            proof = trash = None
             for name in ('github','notion'):
                 self._checkpoint()
                 previous=self.receipt(name,nid) or {}
-                if (name=='github' and previous.get('version')==version
-                        and (not requires_binary_assets(s) or previous.get('binary_assets_verified') is True)
-                        and not self.db.execute('SELECT 1 FROM held WHERE sink=? AND id=? AND version=?',
-                                                (name,nid,version)).fetchone()):
-                    continue
                 try:
+                    if nid in trash_pages and name == 'notion':
+                        from notion_trash import verify_trash
+                        trash = verify_trash(self, s, sinks, trash_pages[nid])
+                        if trash:
+                            break
+                    if verify_equivalent and nid not in trash_pages:
+                        proof = verify_equivalent(self, s, sinks)
+                        if proof:
+                            break
+                    if (name=='github' and previous.get('version')==version
+                            and (not requires_binary_assets(s) or previous.get('binary_assets_verified') is True)
+                            and not self.db.execute('SELECT 1 FROM held WHERE sink=? AND id=? AND version=?',
+                                                    (name,nid,version)).fetchone()):
+                        continue
                     receipt=sinks[name].sync(s,previous or None)
                     if receipt.get('version')!=s['version']: raise Hold('unverified_receipt')
                     before=self.db.total_changes
@@ -366,6 +395,7 @@ class Store:
                     else:counts[name]['verified']+=1
                 except CheckpointFailure:raise
                 except Exception as exc:
+                    name = getattr(exc, 'verification_sink', name)
                     self._held(name,nid,version,exc)
                     blocked.add(nid)
                     if preserve_existing and name == 'notion' and isinstance(exc, Hold) and str(exc) in {
@@ -379,7 +409,20 @@ class Store:
                 if nid in blocked:break
             before = self.db.total_changes
             with self.db:
-                if nid not in blocked and all((self.receipt(k,nid) or {}).get('version')==version for k in sinks):
+                if trash:
+                    self._set('notion_trash:' + nid, trash)
+                    self.db.execute("DELETE FROM held WHERE sink='notion' AND id=? AND version=?", (nid, version))
+                    self.db.execute('DELETE FROM pending WHERE id=? AND version=?', (nid, version))
+                    trashed_count += 1
+                elif proof:
+                    self._set('verified_equivalence:' + nid + ':' + version, proof)
+                    self.db.execute('DELETE FROM held WHERE id=? AND version=? AND reason=?',
+                                    (nid,version,'equivalent_readback_failed'))
+                    self.db.execute('DELETE FROM pending WHERE id=? AND version=?',(nid,version))
+                    equivalent_count += 1
+                elif nid not in blocked and all((self.receipt(k,nid) or {}).get('version')==version for k in sinks):
+                    if nid in trash_pages:
+                        self.db.execute('DELETE FROM journal WHERE k=?', ('notion_trash:' + nid,))
                     self.db.execute('INSERT OR IGNORE INTO delivered VALUES(?,?)',(nid,version))
                     self.db.execute('DELETE FROM pending WHERE id=? AND version=?',(nid,version))
                 if limit is not None:
@@ -389,6 +432,8 @@ class Store:
             if self.db.total_changes != before:
                 self._checkpoint()
         return {**counts,'pending':self.pending_count(), **({'preserved_existing': preserved} if preserve_existing else {}),
+                **({'notion_trash_preserved': trashed_count} if trashed_count else {}),
+                **({'equivalent_verified': equivalent_count} if equivalent_count else {}),
                 **({'time_deferred': True} if time_deferred else {})}
 
 class GitHubSink:

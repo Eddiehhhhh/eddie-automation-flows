@@ -187,6 +187,12 @@ class ReviewedHistoryTests(unittest.TestCase):
                                    paused, report, available))
         return [row['id'] for row in selected], report
 
+    def test_remaining_uses_delivered_versions_even_after_receipts_have_moved(self):
+        with self.store.db:
+            self.store.db.execute('INSERT INTO delivered SELECT id,version FROM inventory')
+        selected, report = self.select()
+        self.assertEqual((selected, report['checked'], report['remaining_approved']), ([], 0, 0))
+
     def test_hourly_identity_and_optional_plan(self):
         env = clock_env()
         self.assertEqual(clock_parent(env), '123')

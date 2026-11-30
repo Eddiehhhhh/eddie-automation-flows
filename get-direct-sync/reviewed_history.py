@@ -200,13 +200,16 @@ def candidates(plan, cfg, store, get, github, notion, paused_ids, report, availa
     skipped = dict(previous.get('skipped', {})) if previous.get('plan_blob') == blob else {}
     excluded = set(value['excluded_source_ids']) | set(paused_ids)
     inventory = dict(store.db.execute('SELECT id,version FROM inventory'))
-    delivered = set(store.db.execute('SELECT id,version FROM delivered'))
+    def covered(sid, version):
+        return (store.db.execute('SELECT 1 FROM delivered WHERE id=? AND version=?', (sid,version)).fetchone()
+                or store.verified_equivalence(sid, version) or store.trash_disposition(sid, version)
+                or all((store.receipt(sink, sid) or {}).get('version') == version for sink in ('github','notion')))
+
     report.update(approved=len(value['reviewed']), checked=0, enqueued=0, suspended=len(skipped))
     recorded = Counter()
     for row in value['reviewed']:
         sid, version, rev = row['source_id'], row['source_version'], row['reviewed_revision']
-        if ((sid, version) in delivered or rev in skipped or
-                all((store.receipt(sink, sid) or {}).get('version') == version for sink in ('github', 'notion'))):
+        if rev in skipped or covered(sid,version):
             continue
         if not available() or report['checked'] >= check_limit:
             break
@@ -244,8 +247,7 @@ def candidates(plan, cfg, store, get, github, notion, paused_ids, report, availa
     report['remaining_approved'] = sum(
         row['reviewed_revision'] not in skipped
         and not store.get('existing_page_conflict:' + row['source_id'])
-        and not all((store.receipt(sink, row['source_id']) or {}).get('version') == row['source_version']
-                    for sink in ('github', 'notion'))
+        and not covered(row['source_id'], row['source_version'])
         for row in value['reviewed']
     )
 
