@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import unquote, urlencode
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -145,13 +146,17 @@ def query_database(
     filter_obj: Optional[Dict[str, Any]] = None,
     page_size: int = 100,
     start_cursor: Optional[str] = None,
+    property_ids: Sequence[str] = (),
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {"page_size": page_size}
     if filter_obj is not None:
         payload["filter"] = filter_obj
     if start_cursor:
         payload["start_cursor"] = start_cursor
-    return notion_request(api_key, "POST", f"/databases/{normalize_notion_id(database_id)}/query", payload)
+    path = f"/databases/{normalize_notion_id(database_id)}/query"
+    if property_ids:
+        path += "?" + urlencode([("filter_properties", unquote(item)) for item in property_ids])
+    return notion_request(api_key, "POST", path, payload)
 
 
 def update_page(api_key: str, page_id: str, properties: Dict[str, Any]) -> Dict[str, Any]:
@@ -162,11 +167,12 @@ def paginate_database(
     api_key: str,
     database_id: str,
     filter_obj: Optional[Dict[str, Any]] = None,
+    *, property_ids: Sequence[str] = (),
 ) -> Iterable[Dict[str, Any]]:
     cursor: Optional[str] = None
     seen_cursors = set()
     while True:
-        response = query_database(api_key, database_id, filter_obj=filter_obj, start_cursor=cursor)
+        response = query_database(api_key, database_id, filter_obj=filter_obj, start_cursor=cursor, property_ids=property_ids)
         for item in response.get("results", []):
             yield item
         if not response.get("has_more"):

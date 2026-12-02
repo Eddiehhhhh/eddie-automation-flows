@@ -1,0 +1,38 @@
+name: Link Get recordings to calendar
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        type: boolean
+        default: false
+        description: Fill missing relations and verify the updated notes
+permissions:
+  contents: read
+concurrency:
+  group: get-recording-calendar-links
+  cancel-in-progress: false
+jobs:
+  link:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Resolve recording dates and calendar links
+        env:
+          NOTION_API_KEY: ${{ secrets.GET_DIRECT_NOTION_TOKEN || secrets.NOTION_API_KEY }}
+          GET_SYNC_CONFIG_JSON: ${{ secrets.GET_SYNC_CONFIG_JSON }}
+          NOTION_DIARY_DATABASE_ID: ${{ secrets.NOTION_DIARY_DATABASE_ID }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$APPLY" == "true" ]]; then args+=(--apply); fi
+          python scripts/link_get_recordings_to_calendar.py "${args[@]}"
