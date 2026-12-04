@@ -549,6 +549,19 @@ class Tests(unittest.TestCase):
             code = runner.main(['--mode', 'inspect'], env)
         self.assertEqual(code, 1)
         self.assertNotIn('bad-json-private', output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())['runtime_stage'], 'configuration')
+
+    def test_legacy_gate_reports_only_fixed_stage(self):
+        env = {k: 'synthetic-private-value' for k in runner.ENV_NAMES}
+        env['GET_SYNC_CONFIG_JSON'] = json.dumps(config())
+        output = io.StringIO()
+        with patch('runner.transports', return_value=(object(), object(), object())), \
+             patch('runner.verify_legacy_writers', side_effect=RuntimeError('PRIVATE_ERROR_VALUE')), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(['--mode', 'sync'], env), 1)
+        self.assertEqual(json.loads(output.getvalue())['runtime_stage'], 'legacy_writer_check')
+        self.assertNotIn('PRIVATE_ERROR_VALUE', output.getvalue())
+        self.assertNotIn('synthetic-private-value', output.getvalue())
 
     def test_configuration_rejects_shared_branches_and_unbounded_hosts(self):
         env = {k: 'synthetic' for k in runner.ENV_NAMES}

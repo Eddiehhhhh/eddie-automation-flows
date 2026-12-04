@@ -316,7 +316,8 @@ def reviewed_revisions(store, requested, batch_size, paused_ids):
 
 
 def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=None,
-            review='', publish_large=None, hourly_env=None, monotonic=time.monotonic):
+            review='', publish_large=None, hourly_env=None, monotonic=time.monotonic,
+            diagnostic=None):
     started = monotonic()
     deadline = started + (45 * 60 if mode == 'history' else RUNTIME_SECONDS)
     maximum = 25 if mode == 'history' else 10
@@ -329,7 +330,11 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
         return inspect(cfg, get_http, github_http, notion_http), 0
     if mode == 'history' and (cfg['scope'] != 'production' or cfg['data_branch'] != 'main'):
         raise Hold('history_requires_production_main')
+    if diagnostic is not None:
+        diagnostic['stage'] = 'legacy_writer_check'
     verify_legacy_writers(cfg, github_http)
+    if diagnostic is not None:
+        diagnostic['stage'] = 'state_acquire'
     remote = RemoteState(github_http, cfg['private_repo'], cfg['state_branch'],
                          cfg['namespace'], owner or run_owner({}))
     store, archive = None, None
@@ -341,6 +346,8 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
         assets.mkdir(mode=0o700)
         try:
             remote.acquire(root / 'state.sqlite')
+            if diagnostic is not None:
+                diagnostic['stage'] = 'sync'
             store = Store(root / 'state.sqlite', checkpoint=remote.checkpoint)
             if getattr(remote, 'recovery_evidence', None):
                 store.set('last_verified_lease_recovery', remote.recovery_evidence)
@@ -556,13 +563,16 @@ def main(argv=None, environ=None):
     args = parser.parse_args(argv)
     if environ is None:
         environ = {k: os.environ.get(k) for k in ENV_NAMES + OWNER_ENV_NAMES + HOURLY_ENV_NAMES}
+    diagnostic = {'stage': 'configuration'}
     try:
         cfg = configuration(environ)
+        diagnostic['stage'] = 'transport_setup'
         from git_media import publish_asset
         publisher = lambda http, *args: publish_asset(http, environ['PRIVATE_VAULT_TOKEN'], *args)
         report, status = execute(cfg, args.mode, args.batch_size, *transports(environ), owner=run_owner(environ),
                                  review=args.reviewed_revisions, publish_large=publisher,
-                                 hourly_env={k: environ.get(k) for k in HOURLY_ENV_NAMES})
+                                 hourly_env={k: environ.get(k) for k in HOURLY_ENV_NAMES},
+                                 diagnostic=diagnostic)
     except CheckpointFailure as error:
         reason = getattr(error, 'reason', 'checkpoint_failed')
         if not re.fullmatch(r'(?:checkpoint_[a-z_]{1,60}|checkpoint_http_[1-5][0-9]{2})', reason):
@@ -579,7 +589,8 @@ def main(argv=None, environ=None):
     except GitHubRateLimit:
         report, status = {'phase': 'held', 'held_reasons': {'github_rate_limit': 1}}, 1
     except Exception:
-        report, status = {'phase': 'held', 'held_reasons': {'runtime_held': 1}}, 1
+        report, status = {'phase': 'held', 'held_reasons': {'runtime_held': 1},
+                          'runtime_stage': diagnostic['stage']}, 1
     print(json.dumps(report, sort_keys=True))
     return status
 
