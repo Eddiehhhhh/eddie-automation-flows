@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from assets import asset_references
 from core import CheckpointFailure, Hold, Store, digest, snapshot
-from remote_state import unpack_checkpoint
+from remote_state import STATE_FILE, unpack_checkpoint
+from retry import GitHubRepositoryQuota, HTTPFailure, TransportFailure
 from test_core import note
 from test_remote_state import GitStateFake
 import runner
@@ -106,6 +107,52 @@ class Archive:
 
 
 class Tests(unittest.TestCase):
+    def test_acquire_reports_read_rejection_and_uncertain_write_without_sink_calls(self):
+        for method, fragment, error, outcome, reason in (
+            ('GET', '/git/ref/', HTTPFailure(403), 'read_failed', 'checkpoint_http_403'),
+            ('PUT', '/contents/' + STATE_FILE, GitHubRepositoryQuota(403),
+             'write_rejected', 'checkpoint_repository_size_quota'),
+            ('PUT', '/contents/' + STATE_FILE, HTTPFailure(403), 'write_rejected', 'checkpoint_http_403'),
+            ('PUT', '/contents/' + STATE_FILE, TransportFailure(),
+             'write_unconfirmed', 'checkpoint_transport_uncertain'),
+        ):
+            with self.subTest(outcome=outcome, reason=reason):
+                git = GitStateFake()
+                calls = []
+                original = git.request
+                def request(actual_method, path, body=None):
+                    if actual_method == method and fragment in path:
+                        calls.append(actual_method)
+                        raise error
+                    return original(actual_method, path, body)
+                with patch.object(git, 'request', request), patch('remote_state.time.sleep'), \
+                     self.assertRaises(CheckpointFailure) as caught:
+                    runner.execute(self.cfg, 'baseline', 10, object(), git, object())
+                failure = caught.exception
+                self.assertEqual((failure.outcome, failure.reason), (outcome, reason))
+                self.assertEqual(calls, [method])
+                self.assertEqual((self.ghtext.calls, self.notext.calls), ([], []))
+                self.assertNotIn('owner/private', repr(vars(failure)))
+
+    def test_acquire_readback_failure_after_put_is_write_unconfirmed(self):
+        original = self.github.request
+        written = [False]
+        def request(method, path, body=None):
+            if method == 'PUT':
+                result = original(method, path, body)
+                written[0] = True
+                return result
+            if written[0] and method == 'GET':
+                raise HTTPFailure(403)
+            return original(method, path, body)
+        with patch.object(self.github, 'request', request), \
+             self.assertRaises(CheckpointFailure) as caught:
+            self.run_mode('baseline')
+        self.assertTrue(written[0])
+        self.assertEqual((caught.exception.outcome, caught.exception.reason),
+                         ('write_unconfirmed', 'checkpoint_http_403'))
+        self.assertEqual((self.ghtext.calls, self.notext.calls), ([], []))
+
     def setUp(self):
         self.cfg = config()
         self.source = Source()
@@ -480,6 +527,7 @@ class Tests(unittest.TestCase):
     def test_checkpoint_reason_survives_freeze_and_is_safely_reported(self):
         failure = CheckpointFailure('private exception message')
         failure.reason = 'checkpoint_remote_state_readback_mismatch'
+        failure.outcome = 'write_unconfirmed'
         enabled = [False]
         def persist(db):
             if enabled[0]:
@@ -493,12 +541,17 @@ class Tests(unittest.TestCase):
             store.set('later', {})
         env = {k: 'synthetic' for k in runner.ENV_NAMES}
         env['GET_SYNC_CONFIG_JSON'] = json.dumps(self.cfg)
-        for reason, expected in ((failure.reason, failure.reason), ('PRIVATE_ERROR_PAYLOAD', 'checkpoint_failed')):
+        for reason, expected, outcome in ((failure.reason, failure.reason, 'write_unconfirmed'),
+                                           ('PRIVATE_ERROR_PAYLOAD', 'checkpoint_failed', 'PRIVATE_ERROR_PAYLOAD')):
             failure.reason = reason
+            failure.outcome = outcome
             output = io.StringIO()
             with patch('runner.transports', return_value=(None, None, None)), patch('runner.execute', side_effect=failure), contextlib.redirect_stdout(output):
                 self.assertEqual(runner.main(['--mode', 'sync'], env), 1)
-            self.assertEqual(json.loads(output.getvalue())['held_reasons'], {expected: 1})
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['held_reasons'], {expected: 1})
+            self.assertEqual(report.get('checkpoint_outcome'),
+                             outcome if outcome == 'write_unconfirmed' else None)
             self.assertNotIn('private exception message', output.getvalue())
 
     def test_config_change_is_bound_and_held(self):

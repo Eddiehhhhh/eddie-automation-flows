@@ -1,7 +1,7 @@
 """Fixed-origin JSON/multipart transport; credentials never reach media downloads."""
 import hashlib,json,math,os,secrets,time,urllib.error,urllib.parse,urllib.request
 from core import NoRedirect,Hold,canonical
-from retry import GitHubRateLimit,HTTPFailure,TransportFailure,retry_after_seconds
+from retry import GitHubRateLimit,GitHubRepositoryQuota,HTTPFailure,TransportFailure,retry_after_seconds
 from assets import AssetTransport,AssetArchive
 
 def github_rate_delay(error):
@@ -17,6 +17,8 @@ def github_rate_delay(error):
         message = json.loads(error.read(8192)).get('message', '')
     except (ValueError, AttributeError, OSError):
         message = ''
+    if error.code == 403 and message == 'Repository is above its size quota':
+        raise GitHubRepositoryQuota(403) from None
     if isinstance(message, str) and any(term in message.lower() for term in
                                         ('secondary rate limit', 'api rate limit exceeded')):
         return 60

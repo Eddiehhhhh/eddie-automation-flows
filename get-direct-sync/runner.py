@@ -21,7 +21,7 @@ from live_http import HTTP, NotionDownload, PacedHTTP
 from media_delivery import GitHubMedia, NotionMedia, manifest_assets, read_asset_bytes
 from notion_sink import NotionSink
 from notion_projection import ProjectedNotionSink
-from remote_state import RemoteState
+from remote_state import RemoteState, _UnconfirmedContents, _checkpoint_reason
 from retry import GitHubRateLimit, HTTPFailure, RetryStopped, TransportFailure
 from vault_sink import VaultGitHubSink
 from source_index import publish as publish_source_index
@@ -345,7 +345,20 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
         assets = root / 'assets'
         assets.mkdir(mode=0o700)
         try:
-            remote.acquire(root / 'state.sqlite')
+            try:
+                remote.acquire(root / 'state.sqlite')
+            except Exception as error:
+                failure = CheckpointFailure('remote_checkpoint_failed')
+                failure.reason = _checkpoint_reason(error)
+                failure.stage = remote._stage
+                if remote._contents_write_started:
+                    failure.outcome = ('write_rejected' if isinstance(error, _UnconfirmedContents) and
+                        (failure.reason.startswith('checkpoint_http_4') or
+                         failure.reason in ('checkpoint_repository_size_quota', 'checkpoint_github_rate_limit'))
+                        else 'write_unconfirmed')
+                else:
+                    failure.outcome = 'read_failed' if remote._stage.startswith('read_') else 'prewrite_failed'
+                raise failure from None
             if diagnostic is not None:
                 diagnostic['stage'] = 'sync'
             store = Store(root / 'state.sqlite', checkpoint=remote.checkpoint)
@@ -581,6 +594,9 @@ def main(argv=None, environ=None):
         if getattr(error, 'release_unconfirmed', False):
             report['lease_release_unconfirmed'] = True
         stage = getattr(error, 'stage', None)
+        outcome = getattr(error, 'outcome', None)
+        if outcome in ('read_failed', 'write_rejected', 'write_unconfirmed', 'prewrite_failed'):
+            report['checkpoint_outcome'] = outcome
         if stage in ('context', 'read_repository', 'read_ref', 'read_commit', 'read_tree', 'read_blob',
                      'write_blob', 'write_tree', 'write_commit', 'write_ref', 'confirm_ref',
                      'verify_readback', 'sqlite_backup', 'compress_checkpoint', 'read_expected_tree',
