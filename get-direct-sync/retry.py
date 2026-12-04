@@ -30,6 +30,10 @@ class GitHubRateLimit(HTTPFailure):
     """A GitHub rejection explicitly identified as throttling."""
     pass
 
+class GitHubRepositoryQuota(HTTPFailure):
+    """GitHub explicitly rejected a repository write for its size quota."""
+    pass
+
 class TransportFailure(RuntimeError):
     def __init__(self):
         super().__init__('transport_uncertain')

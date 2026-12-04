@@ -21,7 +21,7 @@ from live_http import HTTP, NotionDownload, PacedHTTP
 from media_delivery import GitHubMedia, NotionMedia, manifest_assets, read_asset_bytes
 from notion_sink import NotionSink
 from notion_projection import ProjectedNotionSink
-from remote_state import RemoteState
+from remote_state import RemoteState, _UnconfirmedContents, _checkpoint_reason
 from retry import GitHubRateLimit, HTTPFailure, RetryStopped, TransportFailure
 from vault_sink import VaultGitHubSink
 from source_index import publish as publish_source_index
@@ -316,7 +316,8 @@ def reviewed_revisions(store, requested, batch_size, paused_ids):
 
 
 def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=None,
-            review='', publish_large=None, hourly_env=None, monotonic=time.monotonic):
+            review='', publish_large=None, hourly_env=None, monotonic=time.monotonic,
+            diagnostic=None):
     started = monotonic()
     deadline = started + (45 * 60 if mode == 'history' else RUNTIME_SECONDS)
     maximum = 25 if mode == 'history' else 10
@@ -329,7 +330,11 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
         return inspect(cfg, get_http, github_http, notion_http), 0
     if mode == 'history' and (cfg['scope'] != 'production' or cfg['data_branch'] != 'main'):
         raise Hold('history_requires_production_main')
+    if diagnostic is not None:
+        diagnostic['stage'] = 'legacy_writer_check'
     verify_legacy_writers(cfg, github_http)
+    if diagnostic is not None:
+        diagnostic['stage'] = 'state_acquire'
     remote = RemoteState(github_http, cfg['private_repo'], cfg['state_branch'],
                          cfg['namespace'], owner or run_owner({}))
     store, archive = None, None
@@ -340,7 +345,22 @@ def execute(cfg, mode, batch_size, get_http, github_http, notion_http, *, owner=
         assets = root / 'assets'
         assets.mkdir(mode=0o700)
         try:
-            remote.acquire(root / 'state.sqlite')
+            try:
+                remote.acquire(root / 'state.sqlite')
+            except Exception as error:
+                failure = CheckpointFailure('remote_checkpoint_failed')
+                failure.reason = _checkpoint_reason(error)
+                failure.stage = remote._stage
+                if remote._contents_write_started:
+                    failure.outcome = ('write_rejected' if isinstance(error, _UnconfirmedContents) and
+                        (failure.reason.startswith('checkpoint_http_4') or
+                         failure.reason in ('checkpoint_repository_size_quota', 'checkpoint_github_rate_limit'))
+                        else 'write_unconfirmed')
+                else:
+                    failure.outcome = 'read_failed' if remote._stage.startswith('read_') else 'prewrite_failed'
+                raise failure from None
+            if diagnostic is not None:
+                diagnostic['stage'] = 'sync'
             store = Store(root / 'state.sqlite', checkpoint=remote.checkpoint)
             if getattr(remote, 'recovery_evidence', None):
                 store.set('last_verified_lease_recovery', remote.recovery_evidence)
@@ -556,13 +576,16 @@ def main(argv=None, environ=None):
     args = parser.parse_args(argv)
     if environ is None:
         environ = {k: os.environ.get(k) for k in ENV_NAMES + OWNER_ENV_NAMES + HOURLY_ENV_NAMES}
+    diagnostic = {'stage': 'configuration'}
     try:
         cfg = configuration(environ)
+        diagnostic['stage'] = 'transport_setup'
         from git_media import publish_asset
         publisher = lambda http, *args: publish_asset(http, environ['PRIVATE_VAULT_TOKEN'], *args)
         report, status = execute(cfg, args.mode, args.batch_size, *transports(environ), owner=run_owner(environ),
                                  review=args.reviewed_revisions, publish_large=publisher,
-                                 hourly_env={k: environ.get(k) for k in HOURLY_ENV_NAMES})
+                                 hourly_env={k: environ.get(k) for k in HOURLY_ENV_NAMES},
+                                 diagnostic=diagnostic)
     except CheckpointFailure as error:
         reason = getattr(error, 'reason', 'checkpoint_failed')
         if not re.fullmatch(r'(?:checkpoint_[a-z_]{1,60}|checkpoint_http_[1-5][0-9]{2})', reason):
@@ -571,6 +594,9 @@ def main(argv=None, environ=None):
         if getattr(error, 'release_unconfirmed', False):
             report['lease_release_unconfirmed'] = True
         stage = getattr(error, 'stage', None)
+        outcome = getattr(error, 'outcome', None)
+        if outcome in ('read_failed', 'write_rejected', 'write_unconfirmed', 'prewrite_failed'):
+            report['checkpoint_outcome'] = outcome
         if stage in ('context', 'read_repository', 'read_ref', 'read_commit', 'read_tree', 'read_blob',
                      'write_blob', 'write_tree', 'write_commit', 'write_ref', 'confirm_ref',
                      'verify_readback', 'sqlite_backup', 'compress_checkpoint', 'read_expected_tree',
@@ -579,7 +605,8 @@ def main(argv=None, environ=None):
     except GitHubRateLimit:
         report, status = {'phase': 'held', 'held_reasons': {'github_rate_limit': 1}}, 1
     except Exception:
-        report, status = {'phase': 'held', 'held_reasons': {'runtime_held': 1}}, 1
+        report, status = {'phase': 'held', 'held_reasons': {'runtime_held': 1},
+                          'runtime_stage': diagnostic['stage']}, 1
     print(json.dumps(report, sort_keys=True))
     return status
 
