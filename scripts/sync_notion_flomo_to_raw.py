@@ -30,6 +30,8 @@ import cloud_private_checkout as private_checkout
 
 STAGE = Path('Raw/02 Notion/01 Databases/碎片中心/flomo-stage')
 STATE = Path('.github/state/notion-flomo-sync-state.json')
+HISTORY_REVIEW = Path('.github/state/notion-flomo-history-review.json')
+REVIEW_KINDS = {'relation_visibility_unverified', 'source_identity_not_observed'}
 CURRENT_BASE = Path('Raw/01 Flomo/云端')
 MAX_ASSET_BYTES = 50 * 1024 * 1024
 PROPERTY_RENDERER_REVISION = 2
@@ -86,7 +88,10 @@ def safe_partial_diagnostic(result):
         for code in held.values():
             safe = code if isinstance(code, str) and code in SAFE_HOLD_CODES else 'other'
             counts[safe] = counts.get(safe, 0) + 1
-    return {'category': 'partial_capture',
+    reviewed = result.get('reviewed_history')
+    review_counts = ({'reviewed_history_count': len(reviewed), 'unreviewed_held_count': len(held.keys() - reviewed.keys())}
+                     if isinstance(reviewed, dict) and isinstance(held, dict) else {})
+    return {**review_counts, 'category': 'partial_capture',
         'notion_pages': result.get('notion_pages') if type(result.get('notion_pages')) is int else None,
         'flomo_ids': result.get('flomo_ids') if type(result.get('flomo_ids')) is int else None,
         'written': result.get('written') if type(result.get('written')) is int else None,
@@ -403,10 +408,45 @@ def run(root, database_id, api_key, *, apply=False, max_pages=50, downloader=dow
                  property_proof_enabled=property_proof_enabled, property_proof_batch=property_proof_batch)
 
 
+def history_receipt(kind, mid, ident, prior):
+    """Bind a private observation to one captured source, version and condition."""
+    if not prior or prior.get('notion_page_id') != ident:
+        return None
+    version, metadata = prior.get('current_version'), prior.get('metadata_fingerprint')
+    if not all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for v in (version, metadata)):
+        return None
+    return digest(encoded([kind, mid, ident, version, metadata, prior.get('last_edited_time')]))
+
+
+def read_history_review(root):
+    path = safe_path(root, HISTORY_REVIEW)
+    if not path.exists():
+        return {}, None, None
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    entries = data.get('receipt_hashes')
+    when = data.get('observed_at')
+    if (data.get('version') != 1 or not isinstance(when, str) or not notion.parse_time(when)
+            or not isinstance(data.get('observation_sha256'), str)
+            or not re.fullmatch('[0-9a-f]{64}', data['observation_sha256'])
+            or not isinstance(entries, dict) or set(entries) != REVIEW_KINDS):
+        raise ValueError('invalid_history_review')
+    for values in entries.values():
+        if (not isinstance(values, list) or not all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v)
+                for v in values) or len(set(values)) != len(values)):
+            raise ValueError('invalid_history_review')
+    return {k: set(v) for k, v in entries.items()}, when, digest(raw)
+
+
 def incremental_complete(result):
     """Gate the recurring Notion mirror on this capture, not optional history enrichment."""
-    return (result.get('capture_complete') is True and result.get('pending') == 0
-            and not result.get('held'))
+    if result.get('pending') != 0:
+        return False
+    held = result.get('held')
+    if not held:
+        return result.get('capture_complete') is True
+    return (result.get('inventory_complete') is True and result.get('reviewed_history') == held
+            and all(reason in REVIEW_KINDS for reason in held.values()))
 
 
 def sync_exit_code(result, apply):
@@ -621,10 +661,22 @@ def _stage(root, database_id, api_key, *, apply=False, max_pages=50, downloader=
               'local_no_id': no_id, 'attempted': 0, 'written': 0, 'unchanged': 0, 'pending': 0, 'held': identity_holds,
               'variant_groups': {}, 'unmerged_variant_groups': {}, 'stage_only': True,
               'fact_promotion_allowed': False, 'renderer_rewritten': 0, 'property_hydrated': 0}
+    reviewed, observed_at, review_sha = read_history_review(root) if proof_budget is not None else ({}, None, None)
+    if reviewed:
+        report.update(reviewed_history={}, history_observed_at=observed_at, history_review_sha256=review_sha)
+    def retain_reviewed(key, kind, mid, ident, prior):
+        if history_receipt(kind, mid, ident, prior) in reviewed.get(kind, ()):
+            report['reviewed_history'][key] = kind
     if proof_budget is not None:
         for ident, mid in owners.items():
             if ident not in page_ids or not any(page['id'] == ident for page in groups.get(mid, [])):
-                report['held'][mid + '::' + ident] = 'source_identity_not_observed'
+                key = mid + '::' + ident
+                report['held'][key] = 'source_identity_not_observed'
+                # A restored page with a changed memo link is a new problem.
+                if reviewed and ident not in page_ids:
+                    group = state['pages'][mid]
+                    prior = group.get('source_pages', {}).get(ident, group)
+                    retain_reviewed(key, report['held'][key], mid, ident, prior)
     # Fresh and changed input has priority over historical property-proof backfill.
     def page_priority(mid, page):
         group = state['pages'].get(mid, {})
@@ -668,6 +720,8 @@ def _stage(root, database_id, api_key, *, apply=False, max_pages=50, downloader=
                         and prior.get('property_renderer_revision', 1) == PROPERTY_RENDERER_REVISION))):
                 if prior.get('relation_visibility_unverified'):
                     report['held'][failure_key] = 'relation_visibility_unverified'
+                    if reviewed:
+                        retain_reviewed(failure_key, report['held'][failure_key], mid, ident, prior)
                 report['unchanged'] += 1
                 continue
             if not apply or budget_reason or (max_pages and report['attempted'] >= max_pages):
@@ -791,6 +845,7 @@ def _stage(root, database_id, api_key, *, apply=False, max_pages=50, downloader=
         report.update(property_proof_complete=report['capture_complete'], inventory_complete=True,
                       budget_reason=budget_reason, requests=proof_budget.requests)
     report['complete'] = report['capture_complete']
+    report['incremental_complete'] = incremental_complete(report)
     report['unmerged_variant_group_count'] = len(report['unmerged_variant_groups'])
     report['semantic_merge_complete'] = report['capture_complete'] and not report['unmerged_variant_groups']
     if apply: atomic_write(safe_path(root, STAGE / 'coverage.json'), encoded(report))
@@ -816,6 +871,14 @@ def verify_remote_state(root):
         raise ValueError('private_state_readback_failed')
     if git('rev-parse', 'HEAD:' + str(STAGE)) != git('rev-parse', 'origin/main:' + str(STAGE)):
         raise ValueError('private_state_readback_failed')
+    coverage = safe_path(root, STAGE / 'coverage.json')
+    review_sha = json.loads(coverage.read_bytes()).get('history_review_sha256') if coverage.exists() else None
+    if review_sha is not None:
+        data = safe_path(root, HISTORY_REVIEW).read_bytes()
+        blob = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+        if (digest(data) != review_sha or git('rev-parse', 'HEAD:' + str(HISTORY_REVIEW)) != blob
+                or git('rev-parse', 'origin/main:' + str(HISTORY_REVIEW)) != blob):
+            raise ValueError('private_state_readback_failed')
     tree = {}
     for row in git('ls-tree', '-rz', 'HEAD', '--', str(STAGE)).split('\0'):
         if not row: continue
@@ -878,6 +941,7 @@ def main():
     summary = {key: result[key] for key in ('notion_pages', 'flomo_ids', 'flomo_source_pages', 'written', 'unchanged', 'pending',
         'complete', 'capture_complete', 'unmerged_variant_group_count', 'semantic_merge_complete', 'renderer_rewritten', 'property_hydrated')}
     summary['incremental_complete'] = incremental_complete(result)
+    summary['reviewed_history_count'] = len(result.get('reviewed_history', {}))
     exit_code = sync_exit_code(result, args.apply)
     if exit_code: summary['diagnostic'] = safe_partial_diagnostic(result)
     print(json.dumps(summary), flush=True)
