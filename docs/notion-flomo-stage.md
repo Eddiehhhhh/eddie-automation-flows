@@ -340,3 +340,24 @@ proofs as revision 1 until their stage receipt upgrades. The global current
 renderer version is not bumped, so unrelated current notes are not all rewritten.
 The independent original-source followup can still update other notes under its
 own existing limits; this revision does not change that stage or schedule.
+
+## Reviewed historical relations and deleted sources
+
+An independent account reader can confirm a previous relation against the actual
+relation targets, or confirm a specific missing source is in the trash. Preserve
+the original snapshots and every hold in private coverage. The optional private
+`.github/state/notion-flomo-history-review.json` records the observation time,
+evidence reference and receipt hashes grouped by the two observed conditions.
+Each hash binds the reason, memo, source page, captured version, visible metadata
+fingerprint and edit time (the exact `history_receipt` encoding). Generate it only
+after comparing the historical targets with the independent source. An empty or
+absent review cannot resolve any hold. A page count or unchanged title is insufficient.
+
+The existing scheduled reader still uses its dedicated credential and reports
+strict capture and property completeness separately. A complete inventory with
+no pending work can pass incremental acceptance when every remaining hold is an
+exact reviewed version. The run summary reports the historical count. New holds,
+edited versions, a returned source with a changed identity and any publishing or
+readback failure still fail the run. This mechanism records a dated observation.
+It cannot detect later changes invisible to the scoped reader and does not grant
+access to another database.

@@ -119,6 +119,23 @@ jobs:
           python scripts/run_private_command.py --label "Private Flomo state readback" -- \
             python scripts/sync_notion_flomo_to_raw.py --verify-remote-state
 
+      - name: Report previously reviewed history
+        if: ${{ !cancelled() && steps.flomo_sync.outcome == 'success' && steps.flomo_readback.outcome == 'success' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          records = [json.loads(line) for line in (Path(os.environ['RUNNER_TEMP']) / 'flomo-sync-result.json').read_text().splitlines() if line.startswith('{')]
+          count = records[-1]['reviewed_history_count']
+          if type(count) is not int or not 0 <= count <= 1000000:
+              raise SystemExit('Invalid history summary.')
+          if count:
+              msg = f'Incremental backup verified. Separately reviewed historical conditions: {count}. The scoped reader does not reverify those conditions.'
+              print(msg)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as handle:
+                  print(msg, file=handle)
+          PY
+
       - name: Report incomplete Flomo sync
         if: ${{ always() && !cancelled() && (steps.flomo_config.outcome == 'failure' || steps.flomo_sync.outcome == 'failure' || steps.flomo_commit.outcome == 'failure' || steps.flomo_readback.outcome == 'failure') }}
         run: |
@@ -144,7 +161,7 @@ jobs:
           errors = {'unauthorized', 'restricted_resource', 'object_not_found', 'rate_limited', 'invalid_json', 'invalid_request_url', 'invalid_request', 'validation_error', 'conflict_error', 'internal_server_error', 'service_unavailable', 'request_timeout'}
           if isinstance(diagnostic.get('notion_error_code'), str) and diagnostic['notion_error_code'] in errors:
               lines.append('- Notion error: ' + diagnostic['notion_error_code'])
-          for key in ('notion_pages', 'flomo_ids', 'written', 'pending'):
+          for key in ('notion_pages', 'flomo_ids', 'written', 'pending', 'reviewed_history_count', 'unreviewed_held_count'):
               value = diagnostic.get(key)
               if type(value) is int and 0 <= value <= 1000000:
                   lines.append('- ' + key.replace('_', ' ') + ': ' + str(value))
