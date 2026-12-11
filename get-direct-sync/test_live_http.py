@@ -1,6 +1,6 @@
 import io,json,socket,unittest
 from urllib.error import HTTPError
-from retry import GitHubRateLimit, HTTPFailure
+from retry import GitHubRateLimit, GitHubRepositoryQuota, HTTPFailure
 from unittest.mock import patch,MagicMock
 from live_http import HTTP,Hold
 from public_media_transport import PublicDNS,ProxyPinnedHTTPS,media_transport
@@ -9,6 +9,23 @@ class Response(io.BytesIO):
     def __enter__(self):return self
     def __exit__(self,*_):self.close()
 class Tests(unittest.TestCase):
+    def test_github_size_quota_requires_exact_direct_403(self):
+        for status, message, expected in (
+            (403, 'Repository is above its size quota', GitHubRepositoryQuota),
+            (403, 'Repository is above its size quota today', HTTPFailure),
+            (500, 'Repository is above its size quota', HTTPFailure),
+        ):
+            with self.subTest(status=status, message=message):
+                transport = HTTP('https://api.github.com', {})
+                error = HTTPError('https://api.github.com/private', status, 'denied', {},
+                                  Response(json.dumps({'message': message}).encode()))
+                transport.opener.open = MagicMock(side_effect=error)
+                with self.assertRaises(expected) as caught:
+                    transport.request('PUT', '/test', {})
+                self.assertEqual(type(caught.exception), expected)
+                self.assertNotIn(message, repr(caught.exception))
+                self.assertEqual(transport.opener.open.call_count, 1)
+
     def test_multipart_is_bound_to_notion_and_preserves_bytes(self):
         h=HTTP('https://api.notion.com',{'Authorization':'Bearer synthetic'})
         h.opener.open=MagicMock(return_value=Response(b'{"status":"uploaded"}'))

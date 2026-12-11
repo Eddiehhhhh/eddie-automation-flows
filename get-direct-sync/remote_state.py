@@ -21,7 +21,7 @@ import urllib.parse
 import zlib
 
 from core import CheckpointFailure, Hold, canonical
-from retry import GitHubRateLimit, HTTPFailure, RetryStopped, TransportFailure
+from retry import GitHubRateLimit, GitHubRepositoryQuota, HTTPFailure, RetryStopped, TransportFailure
 
 MAX_COMPRESSED = 8 * 1024 * 1024
 MAX_RAW = 128 * 1024 * 1024
@@ -44,6 +44,8 @@ def _checkpoint_reason(error):
         return error.checkpoint_reason
     if isinstance(error, GitHubRateLimit):
         return 'checkpoint_github_rate_limit'
+    if isinstance(error, GitHubRepositoryQuota):
+        return 'checkpoint_repository_size_quota'
     if isinstance(error, HTTPFailure) and type(error.status) is int and 100 <= error.status <= 599:
         return 'checkpoint_http_' + str(error.status)
     if isinstance(error, (TransportFailure, TimeoutError)):
@@ -115,6 +117,7 @@ class RemoteState:
         self.path = None
         self.recovery_evidence = None
         self._stage = 'context'
+        self._contents_write_started = False
         self._pinned_state = None
         self._verified_document = None
         self.prefix = '/repos/' + repo
@@ -122,6 +125,8 @@ class RemoteState:
 
     def _request(self, stage, method, path, body=None):
         self._stage = stage
+        if stage == 'write_contents':
+            self._contents_write_started = True
         return self.http.request(method, path, body)
 
     def _read_ref(self, stage, known_parents=()):
